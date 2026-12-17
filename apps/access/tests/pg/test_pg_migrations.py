@@ -1,0 +1,98 @@
+"""
+Stage 7.2: the migrations as applied to the PostgreSQL test database.
+The first run of this module (with an empty database) applies all of them
+during pytest-django's setup, behind the guards in the root conftest.
+"""
+
+from io import StringIO
+
+import pytest
+from django.apps import apps
+from django.conf import settings
+from django.core.management import call_command
+from django.db import connection
+from django.db.migrations.loader import MigrationLoader
+from django.db.migrations.recorder import MigrationRecorder
+
+from config.testdb import UnsafeTarget, captured_target
+
+from .pg_schema import guarded_migrate, pending_forward, rows, table_names
+
+pytestmark = [pytest.mark.pg, pytest.mark.django_db]
+
+ACCOUNTS_3 = "0003_companymembership_access_level_jobrole_and_more"
+ACCESS_TABLES = ["access_accesschangelog", "access_membershippermission", "access_permission"]
+
+
+def applied_order():
+    return [f"{m.app}.{m.name}" for m in MigrationRecorder.Migration.objects.order_by("id")]
+
+
+def test_every_migration_on_disk_is_applied_and_nothing_else():
+    loader = MigrationLoader(connection)
+    on_disk = {f"{a}.{n}" for a, n in loader.graph.nodes}
+    assert set(applied_order()) == on_disk
+    assert len(on_disk) == 23
+    assert pending_forward() == []
+
+
+def test_application_order_respects_the_dependencies():
+    order = applied_order()
+    at = order.index
+    assert at("auth.0001_initial") < at("accounts.0001_initial")
+    assert at("accounts.0001_initial") < at("accounts.0002_company_companymembership")
+    assert at("accounts.0002_company_companymembership") < at(f"accounts.{ACCOUNTS_3}")
+    assert at(f"accounts.{ACCOUNTS_3}") < at("access.0001_initial")
+
+
+def test_access_0001_declares_exactly_its_two_dependencies():
+    migration = MigrationLoader(connection).disk_migrations[("access", "0001_initial")]
+    user_app = settings.AUTH_USER_MODEL.split(".")[0]
+    assert sorted(migration.dependencies) == sorted(
+        [("accounts", ACCOUNTS_3), (user_app, "__first__")]
+    )
+
+
+def test_the_tables_are_the_14_of_the_base_project_plus_3_access_and_3_teams():
+    names = table_names()
+    assert len(names) == 20
+    assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
+
+
+def test_no_application_data_was_created_by_migrating():
+    for model in apps.get_models(include_auto_created=True):
+        if model._meta.app_label in {"accounts", "access", "teams"}:
+            assert rows(f'SELECT count(*) FROM "{model._meta.db_table}"') == [(0,)], model
+    assert rows(
+        "SELECT count(*) FROM auth_permission WHERE codename = 'operate_company_access'"
+    ) == [(1,)]
+
+
+def test_migrating_again_is_a_no_op_and_state_matches_the_models():
+    assert "No migrations to apply" in guarded_migrate()
+    call_command("migrate", check_unapplied=True, stdout=StringIO())
+    out = StringIO()
+    call_command("makemigrations", check_changes=True, dry_run=True, stdout=out)
+    assert "No changes detected" in out.getvalue()
+
+
+def test_the_pre_migrate_guard_refuses_a_wrong_target(monkeypatch):
+    """Simulate a wrong expectation: migrate must be refused before doing anything."""
+    from config import testdb
+
+    wrong = {**captured_target(), "expected_name": "somewhere_else_test"}
+    monkeypatch.setattr(testdb, "_TARGET", wrong)
+    before = applied_order()
+    with pytest.raises(UnsafeTarget):
+        call_command("migrate", interactive=False, stdout=StringIO())
+    monkeypatch.undo()
+    assert applied_order() == before
+
+
+def test_the_connection_tripwire_refuses_other_databases_and_ports():
+    import psycopg
+
+    target = captured_target()
+    for dbname, port in [(target["dev_name"], 5433), (target["expected_name"], 5432), ("template1", 5433)]:
+        with pytest.raises(UnsafeTarget):
+            psycopg.connect(dbname=dbname, port=port)

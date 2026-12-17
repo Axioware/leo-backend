@@ -1,0 +1,452 @@
+import uuid
+
+from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
+from django.core.exceptions import ValidationError
+from django.db import models
+from django.db.models import ProtectedError
+from django.db.models.functions import Lower
+
+from .managers import UserManager, normalize_email
+from .validators import (
+    validate_company_slug,
+    validate_iana_timezone,
+    validate_lowercase_slug,
+)
+
+
+class User(AbstractBaseUser, PermissionsMixin):
+    """
+    Global login identity.
+
+    A user is deliberately company-agnostic. Company membership, job roles,
+    teams and per-company permissions live in separate models (next phase),
+    so one user can belong to several companies with different access in each.
+    ``last_login`` is inherited from AbstractBaseUser.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    email = models.EmailField("email address", max_length=254, unique=True)
+    first_name = models.CharField(max_length=150, blank=True)
+    last_name = models.CharField(max_length=150, blank=True)
+    phone = models.CharField(max_length=32, blank=True)
+    is_active = models.BooleanField(default=True)
+    is_staff = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = UserManager()
+
+    USERNAME_FIELD = "email"
+    REQUIRED_FIELDS = []
+
+    class Meta:
+        constraints = [
+            # unique=True above is case-sensitive and satisfies Django's
+            # USERNAME_FIELD check; this enforces uniqueness ignoring case.
+            models.UniqueConstraint(
+                Lower("email"), name="accounts_user_email_ci_unique"
+            ),
+        ]
+
+    def __str__(self):
+        return self.email
+
+    def clean(self):
+        # Runs during full_clean(), which ModelForms (including the admin)
+        # call before validate_unique(), so duplicate checks see the
+        # normalised value. super().clean() applies Django's username
+        # normalisation to the login field.
+        super().clean()
+        self.email = normalize_email(self.email)
+
+    def save(self, *args, **kwargs):
+        # Guarantees stored emails are normalised no matter how the instance
+        # was created (manager, admin, serializers, plain User(...).save()).
+        # QuerySet.update() and bulk_create() bypass save() by design.
+        self.email = normalize_email(self.email)
+        super().save(*args, **kwargs)
+
+    def get_full_name(self):
+        return f"{self.first_name} {self.last_name}".strip()
+
+    def get_short_name(self):
+        return self.first_name
+
+
+class Company(models.Model):
+    """
+    A tenant: one real-estate business using the CRM.
+
+    All future tenant-owned records (leads, deals, pipelines, ...) will carry a
+    foreign key to Company. Companies are never deleted; use ``status``.
+    """
+
+    class Status(models.TextChoices):
+        TRIAL = "trial", "Trial"
+        ACTIVE = "active", "Active"
+        SUSPENDED = "suspended", "Suspended"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=255)
+    # Stable unique identifier. Lowercase is enforced by validator and by a
+    # database check constraint, so plain unique=True is enough.
+    slug = models.SlugField(
+        max_length=63, unique=True, validators=[validate_company_slug]
+    )
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.TRIAL
+    )
+    timezone = models.CharField(
+        max_length=64, default="UTC", validators=[validate_iana_timezone]
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name_plural = "companies"
+        ordering = ["name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(slug=Lower("slug")),
+                name="accounts_company_slug_lowercase",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["trial", "active", "suspended"]),
+                name="accounts_company_status_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class CompanyMembership(models.Model):
+    """
+    Connects a global User to a Company.
+
+    This row is the anchor for authorization inside a company. Access level,
+    job roles, teams and permission overrides will attach to it in later
+    phases; none of that lives on the global User.
+    """
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        PENDING = "pending", "Pending"
+        REMOVED = "removed", "Removed"
+
+    class AccessLevel(models.TextChoices):
+        ADMIN = "admin", "Admin"
+        USER = "user", "User"
+        READ_ONLY = "read_only", "Read Only"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # PROTECT: membership history must survive. Removing someone sets
+    # status=REMOVED instead of deleting rows.
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="memberships",
+        # The unique (company, user) constraint below already provides an
+        # index with company as its leading column.
+        db_index=False,
+    )
+    user = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.PROTECT,
+        related_name="company_memberships",
+    )
+    # Default is non-granting: an access-bearing status must be set explicitly.
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.PENDING
+    )
+    # General system access tier, independent per company membership. The
+    # default is deliberately not Admin. Permission logic comes later.
+    access_level = models.CharField(
+        max_length=20, choices=AccessLevel.choices, default=AccessLevel.USER
+    )
+    # Business responsibilities (Sales, Operations, Underwriter, ...). Distinct
+    # from access_level. READ with this field; WRITE only through
+    # apps.accounts.services.assign_job_role()/unassign_job_role(). The M2M
+    # manager (add/remove/set/clear) skips save(), validation and locking; it is
+    # partly guarded (see MembershipJobRole) but is not the supported path.
+    job_roles = models.ManyToManyField(
+        "accounts.JobRole",
+        through="accounts.MembershipJobRole",
+        related_name="memberships",
+        blank=True,
+    )
+    # When the membership first became active. NULL while pending. Set once by
+    # the service layer on first activation and not overwritten when a removed
+    # membership is reactivated (a history model may follow later).
+    joined_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "user"],
+                name="accounts_membership_company_user_unique",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["active", "pending", "removed"]),
+                name="accounts_membership_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(access_level__in=["admin", "user", "read_only"]),
+                name="accounts_membership_access_level_valid",
+            ),
+            # Target for composite foreign keys that must prove a related row
+            # belongs to the same company (see MembershipJobRole).
+            models.UniqueConstraint(
+                fields=["company", "id"],
+                name="accounts_membership_company_id_unique",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.user} @ {self.company}"
+
+
+class JobRole(models.Model):
+    """
+    A company-specific job role (business responsibility), for example Sales,
+    Operations, Underwriter, TC, VA, Manager or HR.
+
+    Job roles drive assignment and alerts. They do not grant access: access is
+    decided by CompanyMembership.access_level and, in a later phase, per-person
+    permissions.
+    """
+
+    # Default role set a new company starts with, to be created by the
+    # company-creation service (not by a data migration). The slug is the
+    # stable identifier business logic should reference; names can be edited.
+    DEFAULT_ROLES = (
+        ("sales", "Sales"),
+        ("operations", "Operations"),
+        ("underwriter", "Underwriter"),
+        ("tc", "TC"),
+        ("va", "VA"),
+        ("manager", "Manager"),
+        ("hr", "HR"),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.PROTECT,
+        related_name="job_roles",
+        # Every unique constraint below leads with company.
+        db_index=False,
+    )
+    name = models.CharField(max_length=100)
+    slug = models.SlugField(max_length=50, validators=[validate_lowercase_slug])
+    # Roles are deactivated, not deleted, so history stays intact.
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "slug"], name="accounts_jobrole_company_slug_unique"
+            ),
+            # No duplicate names within a company, ignoring case.
+            models.UniqueConstraint(
+                models.F("company"),
+                Lower("name"),
+                name="accounts_jobrole_company_name_ci_unique",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(slug=Lower("slug")),
+                name="accounts_jobrole_slug_lowercase",
+            ),
+            # Target for composite foreign keys (see MembershipJobRole).
+            models.UniqueConstraint(
+                fields=["company", "id"], name="accounts_jobrole_company_id_unique"
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    def save(self, *args, **kwargs):
+        self.name = (self.name or "").strip()
+        super().save(*args, **kwargs)
+
+
+class MembershipJobRoleQuerySet(models.QuerySet):
+    """
+    Guards that also apply to Django's many-to-many manager, which calls
+    ``through._default_manager`` for add()/set() (bulk_create) and for
+    remove()/clear()/set() (queryset delete).
+    """
+
+    def bulk_create(self, objs, *args, **kwargs):
+        # bulk_create() never calls save(); run the same rules explicitly.
+        objs = list(objs)
+        for obj in objs:
+            obj._enforce_rules()
+        return super().bulk_create(objs, *args, **kwargs)
+
+    def delete(self):
+        # Assignment history of a removed membership is kept for the record.
+        if self.filter(membership__status=CompanyMembership.Status.REMOVED).exists():
+            raise ProtectedError(
+                "Job role assignments of a removed membership are history and "
+                "cannot be deleted.",
+                set(),
+            )
+        return super().delete()
+
+    delete.queryset_only = True
+
+    # An assignment row records "this membership holds this role". Re-pointing
+    # it would rewrite history without any rule check.
+    IMMUTABLE_FIELDS = frozenset(
+        {"membership", "membership_id", "job_role", "job_role_id", "company", "company_id"}
+    )
+
+    def update(self, **kwargs):
+        if self.IMMUTABLE_FIELDS & kwargs.keys():
+            raise ValidationError(
+                "An existing job role assignment cannot be moved to another "
+                "membership or job role; unassign and assign instead.",
+                code="assignment_immutable",
+            )
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, *args, **kwargs):
+        if self.IMMUTABLE_FIELDS & set(fields):
+            raise ValidationError(
+                "An existing job role assignment cannot be moved to another "
+                "membership or job role; unassign and assign instead.",
+                code="assignment_immutable",
+            )
+        return super().bulk_update(objs, fields, *args, **kwargs)
+
+
+class MembershipJobRole(models.Model):
+    """
+    Assignment of a JobRole to a CompanyMembership.
+
+    SUPPORTED WRITE PATH: use ``apps.accounts.services.assign_job_role()`` and
+    ``unassign_job_role()``. They validate every rule below inside a
+    transaction with row locks, which nothing else here can do.
+
+    Django's many-to-many manager (``membership.job_roles.add() / remove() /
+    set() / clear()``), direct ``MembershipJobRole.objects.create()`` and
+    ``bulk_create()`` are *not* the supported path, because the manager
+    bypasses model save() and model validation, takes no locks and cannot see
+    concurrent changes. As defence in depth, the rules that can be checked per
+    row are enforced here as well, so those calls are rejected rather than
+    silently accepted (see MembershipJobRoleQuerySet and delete()). They are
+    still not a substitute for the service: ``QuerySet.update()`` and raw SQL
+    skip all application code.
+
+    ``company`` is stored on the row on purpose: two composite foreign keys,
+    (company_id, membership_id) -> membership and (company_id, job_role_id) ->
+    job role, are added in migration 0003 with raw SQL (Django cannot declare
+    composite foreign keys). PostgreSQL therefore rejects any row whose
+    membership and job role belong to different companies, however the row is
+    written (ORM, bulk_create, M2M add(), raw SQL).
+
+    Rules enforced by the application only (the database cannot look at a
+    parent row's mutable state without a trigger):
+      * no new assignment on a removed membership,
+      * no new assignment of an inactive job role,
+      * assignments of a removed membership cannot be deleted.
+    Existing assignments are never touched when a role is deactivated or a
+    membership is removed or reactivated. An existing row's membership and job
+    role cannot be changed (save(), update() and bulk_update() reject it).
+    Raw SQL still can; only a database trigger would stop that.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="+")
+    membership = models.ForeignKey(
+        CompanyMembership,
+        on_delete=models.PROTECT,
+        related_name="job_role_assignments",
+    )
+    job_role = models.ForeignKey(
+        JobRole,
+        on_delete=models.PROTECT,
+        related_name="membership_assignments",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = MembershipJobRoleQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["membership", "job_role"],
+                name="accounts_membershipjobrole_unique",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.membership} - {self.job_role}"
+
+    def _enforce_rules(self):
+        """Application-layer rules; the same-company rule is also in the DB."""
+        if not self._state.adding and self.pk is not None:
+            # Existing rows are immutable: to change a role, unassign and
+            # assign through the service. Compared with the stored row, so
+            # editing an in-memory instance and calling save() is rejected.
+            stored = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("membership_id", "job_role_id", "company_id")
+                .first()
+            )
+            if stored is not None and stored != (
+                self.membership_id,
+                self.job_role_id,
+                self.company_id,
+            ):
+                raise ValidationError(
+                    "An existing job role assignment cannot be moved to another "
+                    "membership or job role; unassign and assign instead.",
+                    code="assignment_immutable",
+                )
+        if self.membership_id is None or self.job_role_id is None:
+            return  # field-level validation reports the missing values
+        membership, job_role = self.membership, self.job_role
+        if membership.company_id != job_role.company_id:
+            raise ValidationError(
+                "The job role belongs to a different company than the membership.",
+                code="cross_company_job_role",
+            )
+        self.company_id = membership.company_id
+        # New assignments only: existing rows are history and stay valid when
+        # the membership is removed or the role is deactivated.
+        if self._state.adding:
+            if membership.status == CompanyMembership.Status.REMOVED:
+                raise ValidationError(
+                    "Job roles cannot be assigned to a removed membership.",
+                    code="membership_removed",
+                )
+            if not job_role.is_active:
+                raise ValidationError(
+                    "Inactive job roles cannot be assigned.",
+                    code="job_role_inactive",
+                )
+
+    def clean(self):
+        super().clean()
+        self._enforce_rules()
+
+    def save(self, *args, **kwargs):
+        self._enforce_rules()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.membership.status == CompanyMembership.Status.REMOVED:
+            raise ProtectedError(
+                "Job role assignments of a removed membership are history and "
+                "cannot be deleted.",
+                {self},
+            )
+        return super().delete(*args, **kwargs)

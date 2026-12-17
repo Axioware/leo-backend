@@ -1,0 +1,208 @@
+"""
+Stage 7.2: the real PostgreSQL schema against Django's migration state, in both
+directions, plus the objects Django cannot know about (RunSQL).
+"""
+
+import re
+
+import pytest
+from django.db import connection, models
+from django.db.migrations.executor import MigrationExecutor
+
+from .pg_schema import rows, table_names
+
+pytestmark = [pytest.mark.pg, pytest.mark.django_db]
+
+# Created by RunSQL, so invisible to Django's state.
+RAW_FOREIGN_KEYS = {
+    "accounts_mjr_company_membership_fk", "accounts_mjr_company_jobrole_fk",
+    "access_mp_company_membership_fk", "access_mp_company_granted_by_fk",
+    "access_log_company_actor_fk", "access_log_company_target_fk",
+    "teams_team_company_created_by_fk", "teams_tm_company_team_fk",
+    "teams_tm_company_membership_fk", "teams_tm_company_added_by_fk",
+    "teams_log_company_actor_fk", "teams_log_company_membership_fk",
+}
+EXPECTED_CHECKS = {
+    "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",
+    "access_permission_code_lowercase", "access_permission_kind_valid",
+    "access_permission_action_valid", "access_membershippermission_effect_valid",
+    "access_membershippermission_deny_no_value", "access_changelog_kind_valid",
+    "access_changelog_source_valid", "access_changelog_permission_matches_kind",
+    "access_changelog_identity_valid",
+}
+EXPECTED_UNIQUE = {
+    "accounts_membership_company_id_unique", "accounts_jobrole_company_id_unique",
+    "access_membershippermission_unique",
+}
+EXPECTED_INDEXES = {"access_mp_company_perm_idx", "access_log_company_time_idx", "access_log_target_time_idx"}
+
+
+def state_models():
+    apps = MigrationExecutor(connection).loader.project_state().apps
+    return [
+        m for m in apps.get_models(include_auto_created=True)
+        if m._meta.managed and not m._meta.swapped and not m._meta.proxy
+    ]
+
+
+def pg_type(db_type):
+    return re.sub(r"^varchar", "character varying", db_type)
+
+
+def test_the_tables_are_exactly_those_of_the_migration_state():
+    expected = {m._meta.db_table for m in state_models()} | {"django_migrations"}
+    assert set(table_names()) == expected
+
+
+def test_columns_types_and_nullability_match_the_state():
+    actual = {
+        (t, c): (typ, not notnull)
+        for t, c, typ, notnull in rows(
+            "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
+            "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.attnum > 0 "
+            "AND NOT a.attisdropped AND c.relname <> 'django_migrations'"
+        )
+    }
+    expected = {
+        (m._meta.db_table, f.column): (pg_type(f.db_type(connection)), f.null)
+        for m in state_models() for f in m._meta.local_concrete_fields
+    }
+    assert actual == expected
+
+
+def actual_constraints():
+    """[(table, name, type, columns, ref_table, ref_columns, deferrable, deferred)]"""
+    found = rows(
+        """
+        SELECT c.relname, k.conname, k.contype::text,
+          ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY x(n, i)
+                JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = x.n ORDER BY x.i),
+          r.relname,
+          ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY x(n, i)
+                JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = x.n ORDER BY x.i),
+          k.condeferrable, k.condeferred
+        FROM pg_constraint k
+        JOIN pg_class c ON c.oid = k.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_class r ON r.oid = k.confrelid
+        WHERE n.nspname = 'public' AND c.relname <> 'django_migrations'
+          AND k.contype IN ('p', 'u', 'c', 'f')
+        """
+    )
+    return [(t, n, k, tuple(cols), ref, tuple(rc or ()), d, i) for t, n, k, cols, ref, rc, d, i in found]
+
+
+def test_primary_keys_match_the_state():
+    actual = {(t, cols) for t, _, k, cols, *_ in actual_constraints() if k == "p"}
+    assert actual == {(m._meta.db_table, (m._meta.pk.column,)) for m in state_models()}
+
+
+def test_foreign_keys_match_the_state_plus_the_composite_ones():
+    actual = [c for c in actual_constraints() if c[2] == "f"]
+    raw = {c[1] for c in actual if c[1] in RAW_FOREIGN_KEYS}
+    assert raw == RAW_FOREIGN_KEYS
+    derived = {(t, cols, ref, rc, d, i) for t, n, _, cols, ref, rc, d, i in actual if n not in raw}
+    expected = {
+        (m._meta.db_table, (f.column,), f.related_model._meta.db_table, (f.target_field.column,), True, True)
+        for m in state_models() for f in m._meta.local_concrete_fields
+        if f.is_relation and f.db_constraint
+    }
+    assert derived == expected
+
+
+def test_unique_constraints_match_the_state():
+    actual = {(t, frozenset(cols)) for t, _, k, cols, *_ in actual_constraints() if k == "u"}
+    expected = set()
+    for m in state_models():
+        meta, t = m._meta, m._meta.db_table
+        expected |= {(t, frozenset([f.column])) for f in meta.local_concrete_fields
+                     if f.unique and not f.primary_key}
+        expected |= {(t, frozenset(meta.get_field(n).column for n in group))
+                     for group in meta.unique_together}
+        expected |= {(t, frozenset(meta.get_field(n).column for n in c.fields))
+                     for c in meta.constraints
+                     if isinstance(c, models.UniqueConstraint) and c.fields and c.condition is None}
+    assert actual == expected
+    assert EXPECTED_UNIQUE <= {n for _, n, k, *_ in actual_constraints() if k == "u"}
+
+
+def test_check_constraints_match_the_state():
+    actual = {(t, n) for t, n, k, *_ in actual_constraints() if k == "c"}
+    named = {(m._meta.db_table, c.name) for m in state_models() for c in m._meta.constraints
+             if isinstance(c, models.CheckConstraint)}
+    field_checks = {
+        (m._meta.db_table, f.column) for m in state_models() for f in m._meta.local_concrete_fields
+        if f.db_check(connection)
+    }
+    by_column = {(t, cols[0]) for t, n, k, cols, *_ in actual_constraints()
+                 if k == "c" and (t, n) not in named}
+    assert named <= actual
+    assert by_column == field_checks
+    assert len(actual) == len(named) + len(field_checks)
+    assert EXPECTED_CHECKS <= {n for _, n in actual}
+
+
+def test_indexes_match_the_state():
+    """Every index not backing a constraint must be explained by a model, and vice versa."""
+    found = rows(
+        """
+        SELECT t.relname, i.relname, x.indisunique,
+          ARRAY(SELECT a.attname::text FROM unnest(x.indkey) WITH ORDINALITY k(n, o)
+                JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.n ORDER BY k.o),
+          pg_get_indexdef(x.indexrelid)
+        FROM pg_index x
+        JOIN pg_class i ON i.oid = x.indexrelid
+        JOIN pg_class t ON t.oid = x.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'public' AND t.relname <> 'django_migrations'
+          AND NOT EXISTS (SELECT 1 FROM pg_constraint k
+                          WHERE k.conindid = x.indexrelid AND k.contype IN ('p', 'u'))
+        """
+    )
+    plain, like, named = set(), set(), set()
+    meta_names = set()
+    for m in state_models():
+        meta = m._meta
+        meta_names |= {i.name for i in meta.indexes}
+        meta_names |= {c.name for c in meta.constraints
+                       if isinstance(c, models.UniqueConstraint) and (c.expressions or c.condition)}
+    for table, name, unique, cols, definition in found:
+        if name in meta_names:
+            named.add(name)
+        elif "varchar_pattern_ops" in definition or "text_pattern_ops" in definition:
+            like.add((table, tuple(cols)))
+        else:
+            assert not unique, f"unexplained unique index {name}"
+            plain.add((table, tuple(cols)))
+    expected_plain, expected_like = set(), set()
+    for m in state_models():
+        meta = m._meta
+        for f in meta.local_concrete_fields:
+            if f.db_index and not f.unique:
+                expected_plain.add((meta.db_table, (f.column,)))
+            if (f.db_index or f.unique) and f.db_type(connection).startswith(("varchar", "text")):
+                expected_like.add((meta.db_table, (f.column,)))
+    assert named == meta_names
+    assert plain == expected_plain
+    assert like == expected_like
+    assert EXPECTED_INDEXES <= named
+
+
+def test_only_the_expected_trigger_and_function_exist():
+    triggers = rows(
+        "SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal"
+    )
+    functions = rows(
+        "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = 'public'"
+    )
+    assert sorted(triggers) == [
+        ("access_accesschangelog", "access_accesschangelog_append_only_trg"),
+        ("teams_teamchangelog", "teams_teamchangelog_append_only_trg"),
+    ]
+    assert sorted(functions) == [
+        ("access_accesschangelog_append_only",), ("teams_teamchangelog_append_only",),
+    ]
