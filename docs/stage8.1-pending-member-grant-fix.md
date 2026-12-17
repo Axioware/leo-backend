@@ -1,82 +1,153 @@
-# Stage 8.1: pending-member permission escalation
+# Stage 8.1: pending-member permission escalation, and its hardening
+
+Two commits: `Fix pending membership permission escalation` (the fix) and
+`Harden pending membership activation authorization` (the follow-up that corrects the review
+findings). This document describes the final state.
 
 ## Root cause (verified by tests that failed before the fix)
 
 The grant ceiling compares the target's permission values before and after a change. Both
 callers resolved the target as inactive unless its status was `active`, and an inactive member
 resolves to nothing. For a pending member "before" and "after" were therefore both all-off and
-the ceiling never applied. A non-Admin access manager could, beyond their own authority:
-
-* store grants (`set_permission_override[s]`);
-* clear a deny (`clear_permission_override`);
-* raise the access level (`change_access_level`).
-
-It all took effect when an Admin activated the member.
+the ceiling never applied. A non-Admin access manager could, beyond their own authority, store
+grants, clear denies and raise the access level of a pending member. It all took effect when an
+Admin activated the member.
 
 ## Invariant
 
 A non-Admin never stores on a pending membership anything that would give it more than they
-hold. A membership is not activated for the first time while a stored grant exceeds its
-grantor's current authority.
+hold. A membership is not activated for the first time while **any** permission increase still
+contributing to its access lacks someone who is currently entitled to have made it.
 
 ## Write time
 
-A pending member is judged by what it **would** hold once active. Otherwise the rules are those
-for active members: registry and resolver semantics, choice rank, Read Only clamp, Admin-only
-and Admin-grant-only restrictions.
+A pending member is judged by what it **would** hold once active, so the rules are those for
+active members: registry and resolver semantics, choice rank, Read Only clamp, Admin-only and
+Admin-grant-only restrictions.
 
-## First activation
+* Retired permissions count as in force on both sides of the comparison, for active and pending
+  members alike (their overrides come back with the permission). A non-Admin therefore cannot
+  clear a deny on a retired permission for free, and a catalog sync cannot change the verdict of
+  a write that is in progress. A code that is not in the registry at all cannot be judged, so
+  only an Admin may clear a deny on it.
+* The actor must have an ACTIVE membership **and** an active user account (`actor_inactive`
+  otherwise).
+* Lowering a grant (for example `leads.delete` or a choice value to a lower one) stays allowed
+  and still records the reducer in the audit entry, but it no longer replaces `granted_by`. The
+  original grantor keeps vouching for what is left.
+* Admin-level pending memberships: stored grants are judged and checked like any other, so an
+  unauthorized grant cannot hide behind the Admin level and wake up on demotion. Only Admins can
+  grant the Admin level.
 
-`_assert_pending_grants_authorized` in `apps/access/services.py`, run by
-`set_membership_status` for every actor, Django admin and system included. A grant that would
-give the member something stands only if:
+## First activation: how the increases are found
 
-| Grantor | Stands when |
+"First activation" means `joined_at` is empty (so it covers pending -> removed -> active).
+`set_membership_status` runs `_assert_pending_access_authorized` for every actor, including the
+Django admin and the system. Former members keep their access without a new check.
+
+`granted_by` is no longer what decides; the audit log is. The member's `AccessChangeLog` is
+replayed from the default state (level User, no overrides) in order:
+
+1. Each entry carries `sequence`, a per-membership order number assigned in the same INSERT as
+   the entry (migration `access.0002`). `created_at` alone cannot order entries reliably.
+2. Two views are kept: the member's access level, and the stored overrides as they would resolve
+   at User level, so an override hidden by Read Only or Admin level is still tracked.
+3. For every permission a chain of contributors is kept, one per rank step. A raise appends a
+   contributor for each new step; a lowering truncates the steps above it and adds none. So a
+   grant by A, raised by B and lowered by C leaves A (and B only if the remaining step is B's).
+4. Grants, access-level increases and cleared denies are all increases. Each contributor must
+   still be able to vouch for the step now.
+5. If the member was approved by an Admin (below), replay starts at the last approval.
+
+A contributor vouches only when, at activation time:
+
+| Contributor | Vouches when |
 |---|---|
-| none (system, or operator without a membership) | always |
-| platform operator who has a membership (change log source `django_admin`) | always |
-| member who is an active Admin | always |
-| active non-Admin | holds `team.manage_access` and at least the granted value, and the permission is not Admin-grant-only |
-| anyone else | never |
+| system | always |
+| platform operator without a membership | operator's user account is active |
+| platform operator with a membership | account is active |
+| API actor who is an active Admin | membership ACTIVE and account active |
+| API actor, not Admin | membership ACTIVE, account active, holds `team.manage_access`, holds at least the step's value (a retired permission still counts), and the permission is not Admin-grant-only |
+| anyone, for an approval or an Admin-level step | only an Admin |
 
-Otherwise the call fails with `unauthorized_pending_grant`, naming the codes. Status, audit
-log and overrides are unchanged. An Admin clears the grant (and may grant it again) through
-the existing services, then activates. Granting the same value again without clearing is a
-no-op and does not change the grantor.
+Their membership, account and overrides are read in one statement (`_contributor_facts`), so
+the verdict is one consistent snapshot.
+
+Failure is closed. These are refused with `unverifiable_pending_access`: entries with no
+sequence (legacy or directly written rows) and no later approval, an entry whose old value does
+not match the replayed state, a final replayed state that differs from the stored level or
+overrides, an unknown code that was increased. A member with no history, or whose increases are
+all vouched for, activates normally. A refusal changes nothing: status, overrides and audit log
+stay as they were.
+
+### How an Admin resolves a blocked activation
+
+* `unauthorized_pending_grant`: the message lists the codes. The Admin either approves the access
+  as it stands (below), or changes it: lower, clear or re-grant through the existing services.
+  Re-doing a change makes the Admin the contributor.
+* `unverifiable_pending_access`: the same options. Approval is the way out for legacy rows.
+
+`approve_pending_access(actor, target)` (Admin or trusted actor, not for oneself, only while
+`joined_at` is empty) writes one `approved` audit entry for the level and one per stored
+override, then returns. Those entries make the Admin answer for everything before them. An
+Admin who later leaves or is deactivated stops vouching, and the activation is blocked again
+until someone approves again. The Django admin has no screen for this; it goes through the
+service.
 
 ## Engineering decisions (not LEO behaviour; change if wanted)
 
-* "First activation" means `joined_at` is empty. This covers pending -> removed -> active.
-  Former members keep their overrides without a new check, as before.
-* Retired permissions are checked too, because their grants return with the permission. A
-  code no longer in the registry can only be vouched for by an Admin's grant.
-* Only **grants** are re-checked at activation. An access level or a cleared deny is checked
-  when the manager makes the change, not again if that manager later loses authority.
-* A grant that gives nothing at activation (equal to the baseline, or clamped by Read Only)
-  does not block. If it wakes through a later level change, that change is authorized then.
-* A grant by an Admin who has since left or been demoted no longer vouches.
+* "First activation" is `joined_at` empty; former members are not re-checked.
+* Operator trust requires only an active account.
+* Legacy rows are unverifiable and need an Admin's approval rather than being trusted.
+* A grant that gives nothing at activation does not block; if a later level change wakes it,
+  that change is authorized then.
+* Account deactivation (`User.is_active`) disables a vouching contributor and an acting actor.
 
 ## Schema
 
-No change. `granted_by` and `AccessChangeLog.source` already record provenance.
+`access.0002_changelog_sequence_and_approval`, schema only: nullable `sequence` column, unique
+`(target, sequence)`, the new `approved` kind in the two check constraints. Existing rows keep
+NULL sequence, which is why they are unverifiable. **Run `manage.py migrate` on the development
+database yourself; it was not run from here.** Reversible; covered by the rollback tests.
 
 ## Concurrency
 
-No new lock and no change in lock order. Override writes, status changes and every change to a
-grantor already take the company row lock first, so activation sees them wholly or not at all.
-The grantors' overrides are read in one statement, so a catalog sync (which does not take the
-company lock) is also seen wholly or not at all, as in Stage 7.4. Deadlock retry is unchanged.
+No new locks and no change in lock order (company row, then target, then actor; override rows,
+then permission rows by code). `sequence` is computed inside the INSERT under the company lock,
+so it is gapless per member and needs no extra query. Everything that can change a contributor's
+standing (grants, level changes, deny clears, status changes) holds the company lock, so
+activation sees it wholly or not at all. A catalog sync and an account deactivation do not take
+that lock, but `_contributor_facts` reads in a single statement: the change either committed
+before the statement (activation refuses) or it did not (activation proceeds, as if it ran
+first). An uncommitted change neither blocks nor counts. Deadlock retry covers activation and
+`approve_pending_access`; refusals are not retried.
 
 ## Tests
 
-* `apps/access/tests/test_pending_grants.py`
-* `apps/access/tests/pg/test_pg_pending_grants.py`
+* `apps/access/tests/test_pending_grants.py`, `test_pending_retry.py`: policy, every review
+  finding, Django admin activation, approval, retry.
+* `apps/access/tests/pg/test_pg_pending_grants.py`: races on separate connections. Overlap is
+  forced by holding the first call before its first audit write (or around
+  `_contributor_facts`) and waiting until PostgreSQL reports the second call blocked on it, or
+  until the other commit has finished; nothing relies on timing.
+
+## Historical cleanup (review offline; nothing here was run against any database)
+
+The fix cannot repair data written earlier. Review, preferably with the change log:
+
+* Overrides whose log entry has source `api` and whose actor is not an Admin and did not hold
+  the granted value or `team.manage_access` at the time (unauthorized grants).
+* Access-level raises by non-Admins on pending members, and cleared denies by non-Admins
+  (including on retired permissions), which previously were never checked.
+* Pending memberships that have any history: they will need approval or re-doing.
+* Rows with NULL `sequence` (all rows before `access.0002`) on members who are still pending.
+* Active members whose `joined_at` is NULL: removing and re-activating them counts as a first
+  activation.
+* Active members already escalated stay escalated; remove the grant or level through the services.
+* Grants whose `granted_by` was replaced by a reducer before this fix: provenance is lost; the
+  change log still has the original grantor.
 
 ## Not covered
 
-* Data written before this fix: an already **active** member who was escalated keeps the
-  grant. Review grants whose change-log source is `api` and whose actor is not an Admin.
-* The Django admin cannot edit overrides, so a blocked activation must be resolved through the
-  services; there is no access-management API yet.
-* Stage 9 (invitations) must activate members through `set_membership_status`. It should also
-  expect `unauthorized_pending_grant` when an invitation is accepted.
+* The Django admin cannot edit overrides or approve; there is no access-management API yet.
+* Stage 9 (invitations) must activate through `set_membership_status` and expect both refusal codes.

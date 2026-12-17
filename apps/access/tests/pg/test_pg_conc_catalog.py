@@ -182,9 +182,9 @@ def without(code):
 # the writer is between its first read of the overrides and the grant-limit check.
 # name: (retained code, its effect, retired before the writer starts?, value seen)
 MID_WRITE = {
-    # A retained grant is retired. Stale "still active" after, fresh "retired"
-    # before, would look like the writer handing out leads.delete.
-    "retirement": ("leads.delete", "grant", False, False),
+    # A retained grant is retired. Retired overrides count as in force (Stage
+    # 8.1), so both sides see the grant and the sync cannot change the verdict.
+    "retirement": ("leads.delete", "grant", False, True),
     # A retained deny is reactivated. Stale "retired" after, fresh "active"
     # before, would look like the writer lifting the deny on support.use.
     "reactivation": ("support.use", "deny", True, False),

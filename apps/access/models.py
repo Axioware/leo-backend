@@ -244,6 +244,9 @@ class AccessChangeLog(UUIDModel):
         GRANT = "grant", "Permission granted"
         DENY = "deny", "Permission denied"
         CLEARED = "cleared", "Override cleared"
+        # An Admin's approval of a never-activated member's stored access as it
+        # is (see services.approve_pending_access).
+        APPROVED = "approved", "Pending access approved"
 
     class Source(models.TextChoices):
         API = "api", "API"
@@ -275,6 +278,11 @@ class AccessChangeLog(UUIDModel):
     )
     old_value = models.CharField(max_length=255, blank=True, default="")
     new_value = models.CharField(max_length=255, blank=True, default="")
+    # 1, 2, 3 ... per target membership, assigned by the services in the same
+    # INSERT while holding the company lock, so it gives the order in which the
+    # changes were made (created_at cannot: ties and clock skew). NULL for rows
+    # written before it existed or outside the services: their order is unknown.
+    sequence = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     objects = AccessChangeLogQuerySet.as_manager()
@@ -288,7 +296,9 @@ class AccessChangeLog(UUIDModel):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=Q(kind__in=["access_level", "status", "grant", "deny", "cleared"]),
+                condition=Q(
+                    kind__in=["access_level", "status", "grant", "deny", "cleared", "approved"]
+                ),
                 name="access_changelog_kind_valid",
             ),
             models.CheckConstraint(
@@ -300,6 +310,7 @@ class AccessChangeLog(UUIDModel):
                 condition=(
                     Q(kind__in=["access_level", "status"], permission__isnull=True)
                     | Q(kind__in=["grant", "deny", "cleared"], permission__isnull=False)
+                    | Q(kind="approved")  # the level (no permission) or one override
                 ),
                 name="access_changelog_permission_matches_kind",
             ),
@@ -312,6 +323,9 @@ class AccessChangeLog(UUIDModel):
                     | Q(source="system", actor__isnull=True, operator__isnull=True)
                 ),
                 name="access_changelog_identity_valid",
+            ),
+            models.UniqueConstraint(
+                fields=["target", "sequence"], name="access_log_target_sequence_unique"
             ),
         ]
         indexes = [

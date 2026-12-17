@@ -33,8 +33,11 @@ Rules (see also access.actors for operators and the system):
   * a non-Admin manager cannot raise a target's permission above what the
     manager holds (ordered choices compared by rank); a pending target is judged
     by what it would hold once active;
-  * a first activation is refused while a stored grant exceeds its grantor's
-    current authority (``_assert_pending_grants_authorized``);
+  * a first activation is refused while any increase that still contributes to
+    the member's access (grant, level raise, cleared deny) exceeds its maker's
+    current authority, or cannot be verified from the change log
+    (``_assert_pending_access_authorized``); an Admin resolves it with
+    ``approve_pending_access``;
   * a few permissions (``admin_grant_only``, e.g. team.teams) are granted by
     Admins only;
   * admin-only permissions are never granted to non-Admins, Read Only members
@@ -49,6 +52,8 @@ architecture test fails the build if application code does that.
 from dataclasses import dataclass, field
 
 from django.db import connection, transaction
+from django.db.models import Max, Subquery, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.accounts.models import Company, CompanyMembership, User
@@ -122,11 +127,14 @@ def _open(actor, target):
     trusted = False
     if actor.source == actors.API:
         actor_membership = (
-            CompanyMembership.objects.select_for_update().filter(pk=actor.membership_id).first()
+            CompanyMembership.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(pk=actor.membership_id)
+            .first()
         )
         if actor_membership is None or actor_membership.company_id != target.company_id:
             raise AccessDenied("cross_company", "Actor and target are in different companies.")
-        if actor_membership.status != Status.ACTIVE:
+        if actor_membership.status != Status.ACTIVE or not actor_membership.user.is_active:
             raise AccessDenied("actor_inactive", "The acting membership is not active.")
     elif actor.source == actors.DJANGO_ADMIN:
         # Fresh user row, so permissions are not read from a stale cache.
@@ -204,6 +212,25 @@ def _read_overrides(ctx):
     return rows[ctx.target.pk]
 
 
+def _latent(rows):
+    """
+    Treat every override as in force, retired permission or not. A retired
+    permission's overrides are ignored for now but come back with it, so a
+    change must be judged by what it will mean then (also for pending members).
+    """
+    return [(code, True, effect, value) for code, _, effect, value in rows]
+
+
+def _held(access_level, rows):
+    """
+    What a membership holds for passing on: the lower of its permissions now and
+    its permissions with every retired override back in force.
+    """
+    now = resolver.resolve_values(access_level, True, rows)
+    later = resolver.resolve_values(access_level, True, _latent(rows))
+    return {d.code: min(now[d.code], later[d.code], key=d.rank) for d in registry.all_definitions()}
+
+
 def _assert_ceiling(ctx, before, after):
     """
     A non-Admin manager cannot raise anything above what they hold. Applied to
@@ -211,12 +238,13 @@ def _assert_ceiling(ctx, before, after):
     clearing a deny and access-level changes alike. Lowering is free.
 
     ``before``/``after`` are what the target holds, or for a pending member what
-    they WOULD hold once active (resolve with ``active=True``): a pending
-    member has no permissions, but what is stored takes effect on activation.
+    they WOULD hold once active (resolve with ``active=True``), with retired
+    overrides counted (``_latent``): a pending member has no permissions, but
+    what is stored takes effect on activation.
     """
     if not _limited(ctx):
         return
-    mine = resolver.resolve_values(ctx.actor_membership.access_level, True, ctx.actor_rows)
+    mine = _held(ctx.actor_membership.access_level, ctx.actor_rows)
     for definition in registry.all_definitions():
         code = definition.code
         gained = definition.rank(after[code]) > definition.rank(before[code])
@@ -235,90 +263,312 @@ def _assert_no_admin_only_grant(changed_codes, desired):
             raise AccessDenied("only_admin_grants", f"Only an Admin can grant {code}.")
 
 
-def _granted_by_operator(target, permission_id, grantor_id, value):
-    """
-    True if a membership is recorded as grantor only because a platform operator
-    working in Django admin holds it: they acted as operator, not as a member.
-    Anything unclear is treated as the member's own grant.
-    """
-    sources = set(
-        AccessChangeLog.objects.filter(
-            company_id=target.company_id, target_id=target.pk, actor_id=grantor_id,
-            permission_id=permission_id, kind=AccessChangeLog.Kind.GRANT,
-            new_value=_fmt(("grant", value)),
-        ).values_list("source", flat=True)
-    )
-    return sources == {actors.DJANGO_ADMIN}
+# --- first activation: who raised this pending member's access ------------------
+#
+# A pending member holds nothing, but whatever was stored on them takes effect on
+# activation. At FIRST activation (joined_at empty) every increase that still
+# contributes to their access is checked against the CURRENT authority of
+# whoever made it. Increases are found by replaying the member's change log in
+# ``sequence`` order from the default state (level "user", no overrides):
+#
+#   * two views are kept per permission: the member's own level ("level view")
+#     and a User-level view of the stored overrides ("override view"), so an
+#     override hidden by the member's level (Read Only, or Admin) is still
+#     accounted for and cannot wake up when the level changes;
+#   * each rank step of a permission's value has ONE contributor: whoever last
+#     raised the value across that step. Lowering never adds a contributor, it
+#     only removes the steps above it, so the original grantor stays responsible
+#     for what remains and several people can each answer for one step;
+#   * retired permissions count as in force.
+#
+# FAIL CLOSED: if the history cannot be replayed to exactly the stored state
+# (a missing or unordered entry, an unexplained starting level), activation is
+# refused until an Admin approves the access as it is (approve_pending_access),
+# which restarts the replay from that approval.
 
 
-def _assert_pending_grants_authorized(target):
-    """
-    Before a FIRST activation: every stored grant that would give the member
-    something must still be within its grantor's authority today.
+@dataclass(frozen=True)
+class _Contributor:
+    source: str
+    actor_id: object
+    operator_id: object
+    via: str  # grant, cleared, level, admin_level, approved
 
-    A grant with no grantor came from the system or a platform operator and
-    stands. A member's grant stands if they are an active Admin, or an active
-    holder of team.manage_access who holds at least the granted value (and the
-    permission is not Admin-grant-only). Retired grants count, because they
-    would come back with the permission. Nothing is changed or deleted here.
 
-    Call under the company lock: grants and grantors cannot change meanwhile.
-    The grantors' overrides are read in one statement, so a catalog sync is
-    seen entirely or not at all.
-    """
-    grants = list(
-        MembershipPermission.objects.filter(
-            company_id=target.company_id, membership_id=target.pk,
-            effect=MembershipPermission.Effect.GRANT, granted_by__isnull=False,
-        ).values_list("permission__code", "permission_id", "value", "granted_by_id")
-    )
-    if not grants:
-        return
-    grantor_ids = sorted({g[3] for g in grants})
-    grantors = {
-        m.pk: m
-        for m in CompanyMembership.objects.filter(
-            company_id=target.company_id, pk__in=grantor_ids
-        )
+class _Unverifiable(Exception):
+    pass
+
+
+LEVEL_VIEW, OVERRIDE_VIEW = "level", "override"
+_ACCESS_LOG_KINDS = (
+    AccessChangeLog.Kind.ACCESS_LEVEL, AccessChangeLog.Kind.GRANT, AccessChangeLog.Kind.DENY,
+    AccessChangeLog.Kind.CLEARED, AccessChangeLog.Kind.APPROVED,
+)
+
+
+def _parse(text):
+    """The inverse of ``_fmt``: "" -> None, "deny", "grant", "grant:value"."""
+    if not text:
+        return None
+    effect, _, value = text.partition(":")
+    return (effect, value)
+
+
+def _views(level, overrides):
+    rows = [(code, True, effect, value) for code, (effect, value) in overrides.items()]
+    return {
+        LEVEL_VIEW: resolver.resolve_values(level, True, rows),
+        OVERRIDE_VIEW: resolver.resolve_values(AccessLevel.USER, True, rows),
     }
-    held_rows = _override_rows(target.company_id, grantor_ids)
-    plain = resolver.resolve_values(target.access_level, True)
 
-    unauthorized = []
-    for code, permission_id, value, grantor_id in grants:
-        try:
-            definition = registry.get_definition(code)
-        except registry.UnknownPermission:
-            definition = None  # cannot be judged: only an Admin's grant stands
-        if definition is not None:
-            granted = resolver.resolve_values(
-                target.access_level, True, [(code, True, "grant", value)]
-            )[code]
-            if definition.rank(granted) <= definition.rank(plain[code]):
-                continue  # gives nothing (baseline, clamped or Admin-only)
-        if _granted_by_operator(target, permission_id, grantor_id, value):
-            continue
-        grantor = grantors[grantor_id]
-        if grantor.status == Status.ACTIVE:
-            if grantor.access_level == AccessLevel.ADMIN:
-                continue
-            mine = resolver.resolve_values(grantor.access_level, True, held_rows[grantor_id])
-            if (
-                definition is not None
-                and not definition.admin_grant_only
-                and mine["team.manage_access"]
-                and definition.rank(mine[code]) >= definition.rank(granted)
-            ):
-                continue
-        unauthorized.append(code)
 
+def _replay(target, entries, stored):
+    """
+    Return ({(view, code): [contributor or None per rank step]}, unknown) where
+    ``unknown`` lists (contributor, code) for increases of codes the registry no
+    longer has. Raises _Unverifiable. ``stored`` is {code: (effect, value)}.
+    """
+    entries = [e for e in entries if e["kind"] in _ACCESS_LOG_KINDS]
+    approvals = [
+        e for e in entries
+        if e["kind"] == AccessChangeLog.Kind.APPROVED and e["code"] is None
+    ]
+    if any(e["sequence"] is None for e in approvals):
+        raise _Unverifiable("an approval has no sequence number")
+    steps = {}
+
+    def contributor(e, via):
+        return _Contributor(e["source"], e["actor_id"], e["operator_id"], via)
+
+    def settle(who):
+        views = _views(level, overrides)
+        for view, values in views.items():
+            for d in registry.all_definitions():
+                chain = steps.setdefault((view, d.code), [])
+                rank = d.rank(values[d.code])
+                if rank > len(chain):
+                    chain.extend([who] * (rank - len(chain)))
+                elif rank < len(chain):
+                    del chain[rank:]
+
+    overrides = {}
+    if approvals:
+        start = max(approvals, key=lambda e: e["sequence"])
+        events = sorted(
+            (e for e in entries if e["sequence"] is not None and e["sequence"] > start["sequence"]),
+            key=lambda e: e["sequence"],
+        )
+        level = start["new"]
+        if level not in AccessLevel.values:
+            raise _Unverifiable("an approval records an unknown access level")
+        settle(contributor(start, "approved"))  # the approver answers for what they approved
+    else:
+        if any(e["sequence"] is None for e in entries):
+            raise _Unverifiable("some changes were recorded without an order")
+        events = sorted(entries, key=lambda e: e["sequence"])
+        first = next((e for e in events if e["kind"] == AccessChangeLog.Kind.ACCESS_LEVEL), None)
+        level = first["old"] if first else target.access_level
+        if level not in (AccessLevel.USER, AccessLevel.READ_ONLY):
+            raise _Unverifiable(f"it started at an unexplained access level ({level})")
+        settle(None)  # the default state needs nobody's authority
+
+    unknown = []
+    for e in events:
+        kind = e["kind"]
+        if kind == AccessChangeLog.Kind.ACCESS_LEVEL:
+            if e["old"] != level or e["new"] not in AccessLevel.values:
+                raise _Unverifiable("an access level change does not follow from the last one")
+            level = e["new"]
+            via = "admin_level" if level == AccessLevel.ADMIN else "level"
+        else:
+            code = e["code"]
+            if kind != AccessChangeLog.Kind.APPROVED and e["old"] != _fmt(overrides.get(code)):
+                raise _Unverifiable(f"a change to {code} does not follow from the last one")
+            new = _parse(e["new"])
+            if new is None:
+                overrides.pop(code, None)
+            else:
+                overrides[code] = new
+            via = {"cleared": "cleared", "approved": "approved"}.get(kind, "grant")
+            if kind in (AccessChangeLog.Kind.GRANT, AccessChangeLog.Kind.CLEARED, AccessChangeLog.Kind.APPROVED):
+                try:
+                    registry.get_definition(code)
+                except registry.UnknownPermission:
+                    unknown.append((contributor(e, via), code))
+        settle(contributor(e, via))
+
+    if level != target.access_level or overrides != stored:
+        raise _Unverifiable("the recorded changes do not add up to the stored access")
+    # A deny of a code the registry lacks lowers it: nobody needs to answer for that.
+    unknown = [(c, code) for c, code in unknown if overrides.get(code, ("",))[0] != "deny"]
+    return steps, unknown
+
+
+def _contributor_facts(company_id, membership_ids):
+    """
+    {membership_id: (status, access_level, account_is_active, override rows)} in
+    ONE statement, so membership, account and overrides (with the catalog's
+    retired flags) come from a single snapshot.
+    """
+    facts = {}
+    for pk, status, level, account, code, retired, effect, value in CompanyMembership.objects.filter(
+        company_id=company_id, pk__in=membership_ids
+    ).values_list(
+        "pk", "status", "access_level", "user__is_active",
+        "permission_overrides__permission__code", "permission_overrides__permission__is_active",
+        "permission_overrides__effect", "permission_overrides__value",
+    ):
+        entry = facts.setdefault(pk, (status, level, account, []))
+        if code is not None:
+            entry[3].append((code, retired, effect, value))
+    return facts
+
+
+def _may_vouch(who, code, rank, facts, operators):
+    """Does ``who`` still have the authority to have raised ``code`` to ``rank``?"""
+    if who.source == actors.SYSTEM:
+        return True
+    if who.source == actors.DJANGO_ADMIN and who.actor_id is None:
+        return who.operator_id in operators
+    fact = facts.get(who.actor_id)
+    if fact is None:
+        return False
+    status, level, account_active, rows = fact
+    if not account_active:
+        return False  # a switched-off account authorizes nothing
+    if who.source == actors.DJANGO_ADMIN:
+        return True  # acted as a platform operator, not as this member
+    if who.source != actors.API or status != Status.ACTIVE:
+        return False
+    if level == AccessLevel.ADMIN:
+        return True
+    if who.via in ("approved", "admin_level"):
+        return False  # only an Admin approves or makes an Admin
+    try:
+        definition = registry.get_definition(code)
+    except registry.UnknownPermission:
+        return False  # cannot be judged: only an Admin stands behind it
+    if who.via == "grant" and definition.admin_grant_only:
+        return False
+    mine = _held(level, rows)
+    return bool(mine["team.manage_access"]) and definition.rank(mine[code]) >= rank
+
+
+def _assert_pending_access_authorized(target):
+    """
+    Refuse a first activation unless every increase still contributing to the
+    member's access is within its maker's current authority (see above).
+    Writes nothing. Call under the company lock: the history and the stored
+    access cannot change meanwhile; the people involved are read in one
+    statement.
+    """
+    stored_rows = _override_rows(target.company_id, [target.pk])[target.pk]
+    stored = {code: (effect, value) for code, _, effect, value in stored_rows}
+    entries = [
+        {"sequence": s, "kind": k, "code": c, "old": o, "new": n,
+         "source": src, "actor_id": a, "operator_id": op}
+        for s, k, c, o, n, src, a, op in AccessChangeLog.objects.filter(
+            company_id=target.company_id, target_id=target.pk
+        ).values_list(
+            "sequence", "kind", "permission__code", "old_value", "new_value",
+            "source", "actor_id", "operator_id",
+        )
+    ]
+    try:
+        steps, unknown = _replay(target, entries, stored)
+    except _Unverifiable as exc:
+        raise AccessValidationError(
+            "unverifiable_pending_access",
+            f"Cannot activate: the record of how this member's access was set cannot be "
+            f"verified ({exc}). An Admin must review and approve it first.",
+        ) from None
+
+    needed = {}  # contributor -> {code: highest rank they answer for}
+    for (_, code), chain in steps.items():
+        for rank, who in enumerate(chain, start=1):
+            if who is not None:
+                answers = needed.setdefault(who, {})
+                answers[code] = max(answers.get(code, 0), rank)
+    for who, code in unknown:
+        needed.setdefault(who, {}).setdefault(code, 0)
+    if not needed:
+        return
+
+    actor_ids = sorted({w.actor_id for w in needed if w.actor_id is not None})
+    facts = _contributor_facts(target.company_id, actor_ids)
+    operator_ids = {w.operator_id for w in needed if w.operator_id is not None}
+    operators = set(
+        User.objects.filter(pk__in=operator_ids, is_active=True).values_list("pk", flat=True)
+    ) if operator_ids else set()
+    unauthorized = sorted({
+        code
+        for who, answers in needed.items()
+        for code, rank in answers.items()
+        if not _may_vouch(who, code, rank, facts, operators)
+    })
     if unauthorized:
         raise AccessValidationError(
             "unauthorized_pending_grant",
-            "Cannot activate: the person who granted these permissions may no longer "
-            f"grant them: {', '.join(sorted(unauthorized))}. An Admin must clear them "
-            "(and may grant them again) first.",
+            "Cannot activate: the person who raised these permissions no longer has the "
+            f"authority to: {', '.join(unauthorized)}. An Admin must approve the member's "
+            "access as it is (approve_pending_access), or change it, first.",
         )
+
+
+@retry_on_deadlock
+def approve_pending_access(actor, target):
+    """
+    An Admin vouches for a never-activated member's access exactly as stored
+    (level and overrides). It is recorded in the change log and the check at
+    activation restarts from it. Needed when the record cannot be verified or its
+    makers have lost their authority; the Admin may instead change the access
+    through the usual services. The approving Admin must still be an active
+    Admin at activation.
+    """
+    with transaction.atomic():
+        ctx = _open(actor, target)
+        target = ctx.target
+        _authorize(ctx, needs_admin=True)
+        if target.joined_at is not None:
+            raise AccessValidationError(
+                "not_pending", "Only access that has never been active can be approved."
+            )
+        rows = sorted(_override_rows(target.company_id, [target.pk])[target.pk])
+        permissions = {
+            p.code: p for p in Permission.objects.filter(code__in=[r[0] for r in rows])
+        }
+        kind = AccessChangeLog.Kind.APPROVED
+        entries = [_log(ctx, kind, "", target.access_level)]
+        for code, _, effect, value in rows:
+            entries.append(
+                _log(ctx, kind, "", _fmt((effect, value)), permission=permissions[code])
+            )
+        return AccessResult(True, tuple(entries))
+
+
+def _assert_judgeable(changed_codes, current):
+    """A non-Admin cannot clear a deny on a code the registry no longer has."""
+    for code in changed_codes:
+        old = current.get(code)
+        if old and old[0] == "deny":
+            try:
+                registry.get_definition(code)
+            except registry.UnknownPermission:
+                raise AccessDenied(
+                    "exceeds_grant_ceiling",
+                    f"Only an Admin can change {code}: it is no longer in the permission registry.",
+                ) from None
+
+
+def _only_lowers_a_grant(code, old, new):
+    """grant -> grant with a lower choice: access went down, nobody gave anything."""
+    if not (old and new and old[0] == new[0] == "grant"):
+        return False
+    try:
+        definition = registry.get_definition(code)
+        return definition.rank(new[1]) < definition.rank(old[1])
+    except (registry.UnknownPermission, ValueError):
+        return False
 
 
 def _assert_keeps_an_admin(target):
@@ -352,6 +602,15 @@ def _identity(ctx):
 
 
 def _log(ctx, kind, old="", new="", permission=None):
+    # The next number for this target, in the same INSERT (no extra query). Safe
+    # because every writer holds the company lock; a unique constraint backs it.
+    last = (
+        AccessChangeLog.objects.filter(target_id=ctx.target.pk)
+        .order_by()
+        .values("target_id")
+        .annotate(last=Max("sequence"))
+        .values("last")
+    )
     return AccessChangeLog.objects.create(
         company_id=ctx.target.company_id,
         target=ctx.target,
@@ -359,6 +618,7 @@ def _log(ctx, kind, old="", new="", permission=None):
         permission=permission,
         old_value=old,
         new_value=new,
+        sequence=Coalesce(Subquery(last), Value(0)) + 1,
         **_identity(ctx),
     )
 
@@ -394,6 +654,7 @@ def change_access_level(actor, target, new_level):
             rows = _read_overrides(ctx)  # overrides are kept across level changes
         # Active or pending (removed was refused above): compare what they hold
         # or would hold once active.
+        rows = _latent(rows)
         _assert_ceiling(
             ctx,
             resolver.resolve_values(target.access_level, True, rows),
@@ -427,9 +688,9 @@ def set_membership_status(actor, target, new_status):
         if _is_active_admin(target) and new_status != Status.ACTIVE:
             _assert_keeps_an_admin(target)
         # joined_at is empty until the first activation, so pending -> removed ->
-        # active is checked too. Former members keep their overrides as before.
+        # active is checked too. Former members keep their access as before.
         if new_status == Status.ACTIVE and target.joined_at is None:
-            _assert_pending_grants_authorized(target)
+            _assert_pending_access_authorized(target)
 
         old = target.status
         target.status = new_status
@@ -576,12 +837,11 @@ def _apply_overrides(actor, target, build_desired):
         _authorize(ctx, needs_admin=False)
         if _limited(ctx):
             _assert_no_admin_only_grant(changed_codes, desired)
-        # A retired row that stays keeps being ignored by the resolver. Rows that
-        # stay are not locked, so take their state from the same read as
-        # ``before_rows``: a sync committing meanwhile must not look like a gain.
-        is_active = {code: active_flag for code, active_flag, _, _ in before_rows}
-        is_active.update({code: row.is_active for code, row in locked.items()})
-        after_rows = [(c, is_active.get(c, True), e, v) for c, (e, v) in desired.items()]
+            _assert_judgeable(changed_codes, current)
+        # Retired rows count as in force on both sides (``_latent``), so a sync
+        # committing meanwhile cannot change the decision.
+        before_rows = _latent(before_rows)
+        after_rows = [(c, True, e, v) for c, (e, v) in desired.items()]
         _assert_ceiling(
             ctx,
             resolver.resolve_values(target.access_level, True, before_rows),
@@ -605,7 +865,9 @@ def _apply_overrides(actor, target, build_desired):
             else:
                 obj = existing[code]
                 row = obj.permission = locked[code]
-                obj.effect, obj.value, obj.granted_by = new[0], new[1], granted_by
+                if not _only_lowers_a_grant(code, old, new):
+                    obj.granted_by = granted_by  # a reduction keeps its original grantor
+                obj.effect, obj.value = new
                 obj.save()
                 kind = AccessChangeLog.Kind.GRANT if new[0] == "grant" else AccessChangeLog.Kind.DENY
             entries.append(_log(ctx, kind, _fmt(old), _fmt(new), permission=row))

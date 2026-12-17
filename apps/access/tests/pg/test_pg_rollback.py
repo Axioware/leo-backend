@@ -28,6 +28,7 @@ pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 
 ACCOUNTS_2 = "0002_company_companymembership"
 ACCOUNTS_3 = "0003_companymembership_access_level_jobrole_and_more"
+ACCESS_2 = "0002_changelog_sequence_and_approval"
 ACCESS_TABLES = {"access_permission", "access_membershippermission", "access_accesschangelog"}
 ROLE_TABLES = {"accounts_jobrole", "accounts_membershipjobrole"}
 # teams depends on accounts.0003, so reversing that reverses teams too.
@@ -71,7 +72,9 @@ def test_rollback_and_reapply_access_0001(seeded):
     records = data_snapshot(unrelated, where=where)
     assert records[MEMBERSHIP][0] == 4 and records["accounts_membershipjobrole"][0] == 1
 
-    assert planned(("access", None)) == [("access.0001_initial", True)]
+    assert planned(("access", None)) == [
+        ("access.0002_changelog_sequence_and_approval", True), ("access.0001_initial", True),
+    ]
     try:
         output = guarded_migrate("access", "zero")
         assert "Unapplying access.0001_initial" in output
@@ -92,7 +95,7 @@ def test_rollback_and_reapply_access_0001(seeded):
     assert "Applying access.0001_initial" in output
     assert fingerprint() == baseline
     assert data_snapshot(unrelated, where=where) == records
-    assert applied("access") == ["0001_initial"] and pending_forward() == []
+    assert applied("access") == ["0001_initial", ACCESS_2] and pending_forward() == []
     assert [count(t) for t in sorted(ACCESS_TABLES)] == [0, 0, 0]  # rollback destroys access data
     catalog_sync.sync()
     assert Permission.objects.filter(is_active=True).count() == 39
@@ -110,8 +113,8 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), ("access.0001_initial", True),
-        (f"accounts.{ACCOUNTS_3}", True),
+        ("teams.0001_initial", True), (f"access.{ACCESS_2}", True),
+        ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
         output = guarded_migrate("accounts", "0002")
@@ -150,3 +153,29 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     # Documented data loss: the levels return as the migration default.
     assert dict(rows(f"SELECT access_level, count(*) FROM {MEMBERSHIP} GROUP BY 1")) == {"user": 4}
     assert [count(t) for t in sorted(gone)] == [0] * len(gone)
+
+
+def test_rollback_and_reapply_access_0002(seeded):
+    """Only the sequence column and the approval kind go; everything else stays."""
+    baseline = fingerprint()
+    columns = lambda: {c[1] for c in fingerprint()["columns"] if c[0] == "access_accesschangelog"}
+    constraint_names = lambda: {c[1] for c in fingerprint()["constraints"] if c[0] == "access_accesschangelog"}
+    plan = [("access.0002_changelog_sequence_and_approval", True)]
+    assert planned(("access", "0001_initial")) == plan
+    others = [t for t in table_names() if t != "access_accesschangelog"]
+    records = data_snapshot(others, where={"django_migrations": "t.name <> '%s'" % ACCESS_2})
+    log = data_snapshot(["access_accesschangelog"], without_columns={"access_accesschangelog": ["sequence"]})
+    assert "sequence" in columns() and count("access_accesschangelog") > 0
+    try:
+        output = guarded_migrate("access", "0001_initial")
+        assert f"Unapplying access.{ACCESS_2}" in output
+        assert "sequence" not in columns()
+        assert "access_log_target_sequence_unique" not in constraint_names()
+        assert data_snapshot(["access_accesschangelog"]) == log  # same rows without the column
+        assert data_snapshot(others, where={"django_migrations": "t.name <> '%s'" % ACCESS_2}) == records
+    finally:
+        output = guarded_migrate("access")
+    assert f"Applying access.{ACCESS_2}" in output
+    fingerprint_after = fingerprint()
+    assert fingerprint_after == baseline and pending_forward() == []
+    assert data_snapshot(["access_accesschangelog"], without_columns={"access_accesschangelog": ["sequence"]}) == log
