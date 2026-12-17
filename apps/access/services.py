@@ -30,8 +30,11 @@ Rules (see also access.actors for operators and the system):
   * only an Admin changes an Admin or creates one;
   * a company never loses its last active Admin (but a company that already has
     none can still be repaired);
-  * a non-Admin manager cannot raise a target's effective permission above what
-    the manager holds (ordered choices compared by rank);
+  * a non-Admin manager cannot raise a target's permission above what the
+    manager holds (ordered choices compared by rank); a pending target is judged
+    by what it would hold once active;
+  * a first activation is refused while a stored grant exceeds its grantor's
+    current authority (``_assert_pending_grants_authorized``);
   * a few permissions (``admin_grant_only``, e.g. team.teams) are granted by
     Admins only;
   * admin-only permissions are never granted to non-Admins, Read Only members
@@ -204,8 +207,12 @@ def _read_overrides(ctx):
 def _assert_ceiling(ctx, before, after):
     """
     A non-Admin manager cannot raise anything above what they hold. Applied to
-    the target's effective values before and after the change, so it covers
-    grants, clearing a deny and access-level changes alike. Lowering is free.
+    the target's values before and after the change, so it covers grants,
+    clearing a deny and access-level changes alike. Lowering is free.
+
+    ``before``/``after`` are what the target holds, or for a pending member what
+    they WOULD hold once active (resolve with ``active=True``): a pending
+    member has no permissions, but what is stored takes effect on activation.
     """
     if not _limited(ctx):
         return
@@ -226,6 +233,92 @@ def _assert_no_admin_only_grant(changed_codes, desired):
         new = desired.get(code)
         if new and new[0] == "grant" and registry.get_definition(code).admin_grant_only:
             raise AccessDenied("only_admin_grants", f"Only an Admin can grant {code}.")
+
+
+def _granted_by_operator(target, permission_id, grantor_id, value):
+    """
+    True if a membership is recorded as grantor only because a platform operator
+    working in Django admin holds it: they acted as operator, not as a member.
+    Anything unclear is treated as the member's own grant.
+    """
+    sources = set(
+        AccessChangeLog.objects.filter(
+            company_id=target.company_id, target_id=target.pk, actor_id=grantor_id,
+            permission_id=permission_id, kind=AccessChangeLog.Kind.GRANT,
+            new_value=_fmt(("grant", value)),
+        ).values_list("source", flat=True)
+    )
+    return sources == {actors.DJANGO_ADMIN}
+
+
+def _assert_pending_grants_authorized(target):
+    """
+    Before a FIRST activation: every stored grant that would give the member
+    something must still be within its grantor's authority today.
+
+    A grant with no grantor came from the system or a platform operator and
+    stands. A member's grant stands if they are an active Admin, or an active
+    holder of team.manage_access who holds at least the granted value (and the
+    permission is not Admin-grant-only). Retired grants count, because they
+    would come back with the permission. Nothing is changed or deleted here.
+
+    Call under the company lock: grants and grantors cannot change meanwhile.
+    The grantors' overrides are read in one statement, so a catalog sync is
+    seen entirely or not at all.
+    """
+    grants = list(
+        MembershipPermission.objects.filter(
+            company_id=target.company_id, membership_id=target.pk,
+            effect=MembershipPermission.Effect.GRANT, granted_by__isnull=False,
+        ).values_list("permission__code", "permission_id", "value", "granted_by_id")
+    )
+    if not grants:
+        return
+    grantor_ids = sorted({g[3] for g in grants})
+    grantors = {
+        m.pk: m
+        for m in CompanyMembership.objects.filter(
+            company_id=target.company_id, pk__in=grantor_ids
+        )
+    }
+    held_rows = _override_rows(target.company_id, grantor_ids)
+    plain = resolver.resolve_values(target.access_level, True)
+
+    unauthorized = []
+    for code, permission_id, value, grantor_id in grants:
+        try:
+            definition = registry.get_definition(code)
+        except registry.UnknownPermission:
+            definition = None  # cannot be judged: only an Admin's grant stands
+        if definition is not None:
+            granted = resolver.resolve_values(
+                target.access_level, True, [(code, True, "grant", value)]
+            )[code]
+            if definition.rank(granted) <= definition.rank(plain[code]):
+                continue  # gives nothing (baseline, clamped or Admin-only)
+        if _granted_by_operator(target, permission_id, grantor_id, value):
+            continue
+        grantor = grantors[grantor_id]
+        if grantor.status == Status.ACTIVE:
+            if grantor.access_level == AccessLevel.ADMIN:
+                continue
+            mine = resolver.resolve_values(grantor.access_level, True, held_rows[grantor_id])
+            if (
+                definition is not None
+                and not definition.admin_grant_only
+                and mine["team.manage_access"]
+                and definition.rank(mine[code]) >= definition.rank(granted)
+            ):
+                continue
+        unauthorized.append(code)
+
+    if unauthorized:
+        raise AccessValidationError(
+            "unauthorized_pending_grant",
+            "Cannot activate: the person who granted these permissions may no longer "
+            f"grant them: {', '.join(sorted(unauthorized))}. An Admin must clear them "
+            "(and may grant them again) first.",
+        )
 
 
 def _assert_keeps_an_admin(target):
@@ -299,11 +392,12 @@ def change_access_level(actor, target, new_level):
 
         if rows is None:
             rows = _read_overrides(ctx)  # overrides are kept across level changes
-        active = target.status == Status.ACTIVE
+        # Active or pending (removed was refused above): compare what they hold
+        # or would hold once active.
         _assert_ceiling(
             ctx,
-            resolver.resolve_values(target.access_level, active, rows),
-            resolver.resolve_values(new_level, active, rows),
+            resolver.resolve_values(target.access_level, True, rows),
+            resolver.resolve_values(new_level, True, rows),
         )
 
         old = target.access_level
@@ -332,6 +426,10 @@ def set_membership_status(actor, target, new_status):
             )
         if _is_active_admin(target) and new_status != Status.ACTIVE:
             _assert_keeps_an_admin(target)
+        # joined_at is empty until the first activation, so pending -> removed ->
+        # active is checked too. Former members keep their overrides as before.
+        if new_status == Status.ACTIVE and target.joined_at is None:
+            _assert_pending_grants_authorized(target)
 
         old = target.status
         target.status = new_status
@@ -472,7 +570,6 @@ def _apply_overrides(actor, target, build_desired):
         if not changed_codes:
             return AccessResult(False)
 
-        active = target.status == Status.ACTIVE
         # One read after the permission locks: authorize again on it, so the
         # permission check and the ceiling see the same catalog state.
         before_rows = _read_overrides(ctx)
@@ -487,8 +584,8 @@ def _apply_overrides(actor, target, build_desired):
         after_rows = [(c, is_active.get(c, True), e, v) for c, (e, v) in desired.items()]
         _assert_ceiling(
             ctx,
-            resolver.resolve_values(target.access_level, active, before_rows),
-            resolver.resolve_values(target.access_level, active, after_rows),
+            resolver.resolve_values(target.access_level, True, before_rows),
+            resolver.resolve_values(target.access_level, True, after_rows),
         )
 
         granted_by = ctx.actor_membership if ctx.actor.source != actors.SYSTEM else None
