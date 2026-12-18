@@ -32,7 +32,7 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     loader = MigrationLoader(connection)
     on_disk = {f"{a}.{n}" for a, n in loader.graph.nodes}
     assert set(applied_order()) == on_disk
-    assert len(on_disk) == 26
+    assert len(on_disk) == 27
     assert pending_forward() == []
 
 
@@ -53,15 +53,15 @@ def test_access_0001_declares_exactly_its_two_dependencies():
     )
 
 
-def test_the_tables_are_the_14_of_the_base_project_plus_3_access_and_3_teams():
+def test_the_tables_are_the_14_of_the_base_project_plus_3_access_3_teams_and_2_invitations():
     names = table_names()
-    assert len(names) == 20
+    assert len(names) == 22
     assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
 
 
 def test_no_application_data_was_created_by_migrating():
     for model in apps.get_models(include_auto_created=True):
-        if model._meta.app_label in {"accounts", "access", "teams"}:
+        if model._meta.app_label in {"accounts", "access", "teams", "invitations"}:
             assert rows(f'SELECT count(*) FROM "{model._meta.db_table}"') == [(0,)], model
     assert rows(
         "SELECT count(*) FROM auth_permission WHERE codename = 'operate_company_access'"

@@ -46,6 +46,7 @@ LOCAL_APPS = [
     "apps.common",
     "apps.access",
     "apps.teams",
+    "apps.invitations",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -150,6 +151,8 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 25,
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    # Public token endpoints (invitation preview/accept) are throttled per client.
+    "DEFAULT_THROTTLE_RATES": {"invitation_token": "30/min"},
 }
 
 SIMPLE_JWT = {
@@ -169,3 +172,10 @@ SPECTACULAR_SETTINGS = {
 # Empty by default: nothing is allowed until explicitly configured.
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
 CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
+
+# --- Invitations (Stage 9) ---------------------------------------------------------
+INVITATION_LIFETIME_HOURS = 48  # LEO: a one-time link valid 48 hours
+# The frontend page that receives the link; it posts the token back to
+# /api/v1/invitations/accept/. No default that could point at a real site.
+INVITATION_ACCEPT_URL = env("INVITATION_ACCEPT_URL", default="http://localhost:3000/invite/accept")
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="LEO CRM <no-reply@localhost>")

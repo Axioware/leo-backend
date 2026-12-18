@@ -28,3 +28,6 @@ _default_db = {**DATABASES["default"], "CONN_MAX_AGE": 0}
 if _test_db_name:
     _default_db["TEST"] = {"NAME": _test_db_name}
 DATABASES = {**DATABASES, "default": _default_db}
+
+# Mail goes to django.core.mail.outbox, never over the network.
+MAILERS = {"default": {"BACKEND": "django.core.mail.backends.locmem.EmailBackend"}}

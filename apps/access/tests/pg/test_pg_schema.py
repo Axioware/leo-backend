@@ -21,6 +21,9 @@ RAW_FOREIGN_KEYS = {
     "teams_team_company_created_by_fk", "teams_tm_company_team_fk",
     "teams_tm_company_membership_fk", "teams_tm_company_added_by_fk",
     "teams_log_company_actor_fk", "teams_log_company_membership_fk",
+    "invitations_company_invited_by_fk", "invitations_company_membership_fk",
+    "invitations_company_revoked_by_fk", "invitations_ijr_company_invitation_fk",
+    "invitations_ijr_company_job_role_fk",
 }
 EXPECTED_CHECKS = {
     "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",

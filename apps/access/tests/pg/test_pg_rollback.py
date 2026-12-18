@@ -37,6 +37,8 @@ ACCESS_TABLES = {"access_permission", "access_membershippermission", "access_acc
 ROLE_TABLES = {"accounts_jobrole", "accounts_membershipjobrole"}
 # teams depends on accounts.0003, so reversing that reverses teams too.
 TEAM_TABLES = {"teams_team", "teams_teammembership", "teams_teamchangelog"}
+# invitations depends on accounts.0003 as well, so reversing that reverses it too.
+INVITATION_TABLES = {"invitations_invitation", "invitations_invitationjobrole"}
 TEAM_FUNCTION = "teams_teamchangelog_append_only"
 MEMBERSHIP = "accounts_companymembership"
 SHAPE = ("columns", "constraints", "indexes", "triggers")
@@ -110,16 +112,17 @@ def test_rollback_and_reapply_access_0001(seeded):
 def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert not connection.in_atomic_block
     baseline = fingerprint()
-    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES
+    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES
     unrelated = [t for t in table_names() if t not in gone and t != MEMBERSHIP]
-    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams') OR (t.app = 'accounts' AND t.name = '{ACCOUNTS_3}'))"}
+    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name = '{ACCOUNTS_3}'))"}
     records = data_snapshot(unrelated, where=where)
     memberships = data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]})
     levels = dict(rows(f"SELECT access_level, count(*) FROM {MEMBERSHIP} GROUP BY 1"))
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        ("teams.0001_initial", True), ("invitations.0001_initial", True),
+        (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
         (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
