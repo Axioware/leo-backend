@@ -29,7 +29,9 @@ def test_created_membership_is_pending_user_without_joined_at(op_client, world, 
     assert r.status_code == 302
     m = CompanyMembership.objects.get(user=newcomer)
     assert (m.status, m.access_level, m.joined_at) == ("pending", "user", None)
-    assert not AccessChangeLog.objects.filter(target=m).exists()  # grants nothing, no access change
+    # Nothing is granted or changed: the only entry records the starting level.
+    (entry,) = AccessChangeLog.objects.filter(target=m)
+    assert (entry.kind, entry.old_value, entry.new_value, entry.sequence) == ("created", "", "user", 1)
 
 
 def test_tampered_post_cannot_create_active_or_admin(op_client, world, newcomer):

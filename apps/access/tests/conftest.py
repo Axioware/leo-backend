@@ -1,4 +1,5 @@
 import pytest
+from django.utils import timezone
 
 from apps.accounts.models import Company, CompanyMembership, User
 
@@ -17,8 +18,10 @@ def world(db, catalog):
 
     def member(company, email, level, status="active"):
         user = User.objects.create_user(email=email, password="pw-12345!x")
+        # An active member was activated through the service, which sets joined_at.
         return CompanyMembership.objects.create(
-            company=company, user=user, status=status, access_level=level
+            company=company, user=user, status=status, access_level=level,
+            joined_at=timezone.now() if status == "active" else None,
         )
 
     return {

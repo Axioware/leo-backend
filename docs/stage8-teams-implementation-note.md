@@ -42,9 +42,8 @@ it; job roles never count. Only an Admin (or the system or a platform operator) 
   `team.invites`, `team.lead_distribution` and `team.default_seats` need the same flag when built.
 * Teams Round Robin questions in section 12 of the report (rep on two teams, whole team away,
   absence and owed turns) must be answered before the distribution stage.
-* Existing access rule, found while testing Stage 8 and **not changed**: the grant limit compares
-  effective values, and a pending member has none, so a non-Admin manager can grant a pending member
-  a permission the manager does not hold. It takes effect on activation.
+* The pending-member grant gap found while testing Stage 8 is fixed in Stage 8.1; see
+  `stage8.1-pending-member-grant-fix.md`.
 
 ## Deployment
 

@@ -42,7 +42,7 @@ from apps.accounts.admin import MembershipJobRoleInline
 from apps.accounts.models import CompanyMembership
 from apps.common.retry import is_deadlock
 
-from .actors import OPERATOR_PERMISSION
+from .actors import OPERATOR_PERMISSION, Actor
 from .admin_forms import (
     AdminSaveConflict,
     AdminSaveRejected,
@@ -54,6 +54,7 @@ from .admin_forms import (
 )
 from .exceptions import AccessDenied, AccessValidationError
 from .models import AccessChangeLog, MembershipPermission, Permission
+from .services import record_membership_created
 
 logger = logging.getLogger("apps.access.admin")
 
@@ -186,6 +187,13 @@ class CompanyMembershipAdmin(admin.ModelAdmin):
                     "Admin may only create pending/user memberships with no joined_at."
                 )
             super().save_model(request, obj, form, change)
+            # Record the starting access level (same transaction as the add), so
+            # the baseline is a fact. Recorded as the operator if they hold the
+            # operator permission, otherwise as the system.
+            operator = request.user.is_active and request.user.has_perm(OPERATOR_PERMISSION)
+            record_membership_created(
+                Actor.django_admin(request.user) if operator else Actor.system(), obj
+            )
             return
 
         # Change: never super().save_model()/obj.save(). The form carries the

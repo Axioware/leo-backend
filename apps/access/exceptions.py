@@ -13,7 +13,8 @@ exceeds_grant_ceiling, operator_not_authorized, last_admin, target_removed,
 target_not_found, invalid_access_level, invalid_status, invalid_transition,
 unknown_permission, permission_not_in_catalog, permission_retired,
 permission_admin_only, read_only_clamp, invalid_override_value,
-duplicate_permission, admin_overrides_not_allowed, only_admin_grants.
+duplicate_permission, admin_overrides_not_allowed, only_admin_grants,
+unauthorized_pending_grant, unverifiable_pending_access, stale_approval, not_pending, not_new.
 """
 
 from django.core.exceptions import PermissionDenied, ValidationError

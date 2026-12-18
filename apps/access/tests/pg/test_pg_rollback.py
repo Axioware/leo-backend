@@ -13,7 +13,9 @@ forward again in ``finally``, and nothing unrelated may change.
 import pytest
 from django.db import connection
 
-from apps.access import catalog_sync
+from django.db.migrations.exceptions import IrreversibleError
+
+from apps.access import catalog_sync, services
 from apps.access.actors import Actor
 from apps.access.models import AccessChangeLog, MembershipPermission, Permission
 from apps.access.services import OverrideSpec, change_access_level, set_permission_override
@@ -28,6 +30,9 @@ pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 
 ACCOUNTS_2 = "0002_company_companymembership"
 ACCOUNTS_3 = "0003_companymembership_access_level_jobrole_and_more"
+ACCESS_2 = "0002_changelog_sequence_and_approval"
+ACCESS_3 = "0003_approval_rollback_guard"
+ACCESS_4 = "0004_changelog_created_kind"
 ACCESS_TABLES = {"access_permission", "access_membershippermission", "access_accesschangelog"}
 ROLE_TABLES = {"accounts_jobrole", "accounts_membershipjobrole"}
 # teams depends on accounts.0003, so reversing that reverses teams too.
@@ -71,7 +76,10 @@ def test_rollback_and_reapply_access_0001(seeded):
     records = data_snapshot(unrelated, where=where)
     assert records[MEMBERSHIP][0] == 4 and records["accounts_membershipjobrole"][0] == 1
 
-    assert planned(("access", None)) == [("access.0001_initial", True)]
+    assert planned(("access", None)) == [
+        (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        (f"access.{ACCESS_2}", True), ("access.0001_initial", True),
+    ]
     try:
         output = guarded_migrate("access", "zero")
         assert "Unapplying access.0001_initial" in output
@@ -92,7 +100,8 @@ def test_rollback_and_reapply_access_0001(seeded):
     assert "Applying access.0001_initial" in output
     assert fingerprint() == baseline
     assert data_snapshot(unrelated, where=where) == records
-    assert applied("access") == ["0001_initial"] and pending_forward() == []
+    assert applied("access") == ["0001_initial", ACCESS_2, ACCESS_3, ACCESS_4]
+    assert pending_forward() == []
     assert [count(t) for t in sorted(ACCESS_TABLES)] == [0, 0, 0]  # rollback destroys access data
     catalog_sync.sync()
     assert Permission.objects.filter(is_active=True).count() == 39
@@ -110,8 +119,8 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), ("access.0001_initial", True),
-        (f"accounts.{ACCOUNTS_3}", True),
+        ("teams.0001_initial", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
         output = guarded_migrate("accounts", "0002")
@@ -150,3 +159,149 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     # Documented data loss: the levels return as the migration default.
     assert dict(rows(f"SELECT access_level, count(*) FROM {MEMBERSHIP} GROUP BY 1")) == {"user": 4}
     assert [count(t) for t in sorted(gone)] == [0] * len(gone)
+
+
+LOG = "access_accesschangelog"
+
+
+def columns():
+    return {c[1] for c in fingerprint()["columns"] if c[0] == LOG}
+
+
+def constraint_names():
+    return {c[1] for c in fingerprint()["constraints"] if c[0] == LOG}
+
+
+def kinds():
+    return dict(rows(f"SELECT kind, count(*) FROM {LOG} GROUP BY 1"))
+
+
+def pending(world, email="pending@example.com"):
+    return world["member"](world["c1"], email, "user", status="pending")
+
+
+def add_approval(world):
+    """An approval, as an Admin would make it (the system is trusted and needs no membership)."""
+    target = pending(world, "approval@example.com")
+    services.approve_pending_access(Actor.system(), target, services.pending_access_version(target))
+
+
+def add_creation_record(world):
+    services.record_membership_created(Actor.system(), pending(world, "created@example.com"))
+
+
+def unchanged_by_a_refusal(world, target_migration, name, message):
+    """The refusal changes nothing the refused step would have: rows, schema, records."""
+    before = fingerprint()
+    others = [t for t in table_names() if t != LOG]
+    records = data_snapshot(others)
+    log = data_snapshot([LOG])
+    applied_before = applied("access")
+    with pytest.raises(IrreversibleError) as refusal:
+        guarded_migrate("access", target_migration)
+    assert name in str(refusal.value) and message in str(refusal.value)
+    assert fingerprint() == before
+    assert data_snapshot(others) == records and data_snapshot([LOG]) == log
+    assert applied("access") == applied_before
+
+
+def test_rollback_of_access_0004_without_creation_records(seeded):
+    """The "created" kind goes; every other audit row, with its sequence, stays."""
+    baseline = fingerprint()
+    log = data_snapshot([LOG])
+    others = [t for t in table_names() if t != LOG]
+    records = data_snapshot(others, where={"django_migrations": f"t.name <> '{ACCESS_4}'"})
+    assert planned(("access", ACCESS_3)) == [(f"access.{ACCESS_4}", True)]
+    assert "created" not in kinds()
+    try:
+        output = guarded_migrate("access", ACCESS_3)
+        assert f"Unapplying access.{ACCESS_4}" in output
+        assert data_snapshot([LOG]) == log  # not one audit row touched, sequence included
+        assert data_snapshot(others, where={"django_migrations": f"t.name <> '{ACCESS_4}'"}) == records
+        assert applied("access") == ["0001_initial", ACCESS_2, ACCESS_3]
+    finally:
+        guarded_migrate("access")
+    assert fingerprint() == baseline and pending_forward() == [] and data_snapshot([LOG]) == log
+
+
+def test_rollback_of_access_0004_is_refused_while_creation_records_exist(seeded):
+    add_creation_record(seeded)
+    assert kinds()["created"] == 1
+    unchanged_by_a_refusal(seeded, ACCESS_3, "access.0004", "'created' audit row")
+    assert kinds()["created"] == 1  # the record is still there
+
+
+def test_rollback_of_access_0004_may_go_ahead_when_only_approvals_exist(seeded):
+    """Approvals only matter to the older schema: stepping back to 0003 keeps them."""
+    add_approval(seeded)
+    log = data_snapshot([LOG])
+    try:
+        guarded_migrate("access", ACCESS_3)
+        assert data_snapshot([LOG]) == log
+    finally:
+        guarded_migrate("access")
+    assert data_snapshot([LOG]) == log and pending_forward() == []
+
+
+def test_rollback_to_access_0001_without_approvals_drops_only_the_sequence(seeded):
+    baseline = fingerprint()
+    others = [t for t in table_names() if t != LOG]
+    skip = f"t.name NOT IN ('{ACCESS_2}', '{ACCESS_3}', '{ACCESS_4}')"
+    records = data_snapshot(others, where={"django_migrations": skip})
+    log = data_snapshot([LOG], without_columns={LOG: ["sequence"]})
+    assert "sequence" in columns() and count(LOG) > 0 and not {"approved", "created"} & set(kinds())
+    assert planned(("access", "0001_initial")) == [
+        (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True), (f"access.{ACCESS_2}", True),
+    ]
+    try:
+        output = guarded_migrate("access", "0001_initial")
+        for name in (ACCESS_4, ACCESS_3, ACCESS_2):
+            assert f"Unapplying access.{name}" in output
+        assert "sequence" not in columns()
+        assert "access_log_target_sequence_unique" not in constraint_names()
+        assert data_snapshot([LOG]) == log  # the same rows, minus the column
+        assert data_snapshot(others, where={"django_migrations": skip}) == records
+        assert applied("access") == ["0001_initial"]
+    finally:
+        guarded_migrate("access")
+    assert fingerprint() == baseline and pending_forward() == []
+    # Documented: the order numbers are gone for good, so these rows are unordered.
+    assert rows(f"SELECT count(*) FROM {LOG} WHERE sequence IS NOT NULL")[0][0] == 0
+    assert data_snapshot([LOG], without_columns={LOG: ["sequence"]}) == log
+
+
+def test_rollback_to_access_0001_is_refused_while_approvals_exist(seeded):
+    add_approval(seeded)
+    approvals = kinds()["approved"]
+    others = [t for t in table_names() if t != LOG]
+    log = data_snapshot([LOG])
+    try:
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("access", "0001_initial")
+        assert "access.0002" in str(refusal.value) and "'approved' audit row" in str(refusal.value)
+        # access.0004 had nothing to refuse and is its own transaction: it was undone;
+        # 0003 refused before changing anything, so 0002 and 0003 are still applied.
+        assert applied("access") == ["0001_initial", ACCESS_2, ACCESS_3]
+        assert "sequence" in columns()
+        assert data_snapshot([LOG]) == log and kinds()["approved"] == approvals
+        assert data_snapshot(others)  # unrelated data untouched
+    finally:
+        guarded_migrate("access")
+    assert applied("access") == ["0001_initial", ACCESS_2, ACCESS_3, ACCESS_4]
+    assert pending_forward() == [] and data_snapshot([LOG]) == log and kinds()["approved"] == approvals
+
+
+def test_rollback_to_access_0001_is_refused_while_creation_records_exist(seeded):
+    add_creation_record(seeded)
+    unchanged_by_a_refusal(seeded, "0001_initial", "access.0004", "'created' audit row")
+
+
+def test_a_refusal_never_touches_the_append_only_trigger(seeded):
+    add_approval(seeded)
+    before = [t for t in fingerprint()["triggers"] if t[0] == LOG]
+    try:
+        with pytest.raises(IrreversibleError):
+            guarded_migrate("access", "0001_initial")
+    finally:
+        guarded_migrate("access")
+    assert [t for t in fingerprint()["triggers"] if t[0] == LOG] == before and before
