@@ -247,6 +247,9 @@ class AccessChangeLog(UUIDModel):
         # An Admin's approval of a never-activated member's stored access as it
         # is (see services.approve_pending_access).
         APPROVED = "approved", "Pending access approved"
+        # The initial access level of a membership, recorded once, first, by
+        # services.record_membership_created (Django admin, invitations ...).
+        CREATED = "created", "Membership created"
 
     class Source(models.TextChoices):
         API = "api", "API"
@@ -297,7 +300,9 @@ class AccessChangeLog(UUIDModel):
         constraints = [
             models.CheckConstraint(
                 condition=Q(
-                    kind__in=["access_level", "status", "grant", "deny", "cleared", "approved"]
+                    kind__in=[
+                        "access_level", "status", "grant", "deny", "cleared", "approved", "created",
+                    ]
                 ),
                 name="access_changelog_kind_valid",
             ),
@@ -308,7 +313,7 @@ class AccessChangeLog(UUIDModel):
             # Permission changes name the permission; access/status changes do not.
             models.CheckConstraint(
                 condition=(
-                    Q(kind__in=["access_level", "status"], permission__isnull=True)
+                    Q(kind__in=["access_level", "status", "created"], permission__isnull=True)
                     | Q(kind__in=["grant", "deny", "cleared"], permission__isnull=False)
                     | Q(kind="approved")  # the level (no permission) or one override
                 ),

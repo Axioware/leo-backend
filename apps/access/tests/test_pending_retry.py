@@ -32,7 +32,9 @@ def test_activation_is_checked_again_on_each_attempt(svc, pending, monkeypatch):
 
 def test_approval_succeeds_after_deadlocks_with_one_set_of_audit_rows(svc, pending, monkeypatch):
     logged = fail_after(monkeypatch, services, "_log", 2)
-    result = services.approve_pending_access(Actor.api(svc["admin"]), pending)
+    result = services.approve_pending_access(
+            Actor.api(svc["admin"]), pending, services.pending_access_version(pending)
+        )
     assert len(result.log_entries) == 2 and len(logged) == 4  # 2 failed first writes + 2 entries
     assert AccessChangeLog.objects.filter(target=pending, kind="approved").count() == 2
 
@@ -41,5 +43,7 @@ def test_approval_gives_up_after_three_and_changes_nothing(svc, pending, monkeyp
     fail_after(monkeypatch, services, "_log", 99)
     before = AccessChangeLog.objects.count()
     with pytest.raises(OperationalError):
-        services.approve_pending_access(Actor.api(svc["admin"]), pending)
+        services.approve_pending_access(
+            Actor.api(svc["admin"]), pending, services.pending_access_version(pending)
+        )
     assert AccessChangeLog.objects.count() == before

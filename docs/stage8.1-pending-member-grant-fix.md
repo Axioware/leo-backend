@@ -1,8 +1,10 @@
 # Stage 8.1: pending-member permission escalation, and its hardening
 
-Two commits: `Fix pending membership permission escalation` (the fix) and
-`Harden pending membership activation authorization` (the follow-up that corrects the review
-findings). This document describes the final state.
+Three commits: `Fix pending membership permission escalation` (the fix), `Harden pending
+membership activation authorization` (the follow-up that corrects the first review) and a third
+that corrects the four defects of the final review (approval precondition, migration
+reversibility, codes the registry lacks, recorded starting level). This document describes the
+final state.
 
 ## Root cause (verified by tests that failed before the fix)
 
@@ -50,6 +52,9 @@ replayed from the default state (level User, no overrides) in order:
 
 1. Each entry carries `sequence`, a per-membership order number assigned in the same INSERT as
    the entry (migration `access.0002`). `created_at` alone cannot order entries reliably.
+   Where it starts: if the member has a `created` entry (see "The starting level"), that entry
+   must be the first one and gives the initial level; otherwise the start is inferred from the
+   first access-level entry (or the current level) and must be User or Read Only.
 2. Two views are kept: the member's access level, and the stored overrides as they would resolve
    at User level, so an override hidden by Read Only or Admin level is still tracked.
 3. For every permission a chain of contributors is kept, one per rank step. A raise appends a
@@ -73,10 +78,17 @@ A contributor vouches only when, at activation time:
 Their membership, account and overrides are read in one statement (`_contributor_facts`), so
 the verdict is one consistent snapshot.
 
+Only what is still stored needs someone to answer for it. A permission that was granted and
+then cleared, denied or lowered leaves nobody responsible for the part that is gone, including a
+code the registry no longer has: for such a code (which cannot be ranked) the contributor who
+last stored the grant that is still there answers for it, and only an Admin or a trusted actor
+can. A clear or a deny of it, by anyone, leaves nothing to answer for.
+
 Failure is closed. These are refused with `unverifiable_pending_access`: entries with no
 sequence (legacy or directly written rows) and no later approval, an entry whose old value does
 not match the replayed state, a final replayed state that differs from the stored level or
-overrides, an unknown code that was increased. A member with no history, or whose increases are
+overrides, a creation record that is not the first entry or is duplicated, a start at an
+unexplained level. A member with no history, or whose increases are
 all vouched for, activates normally. A refusal changes nothing: status, overrides and audit log
 stay as they were.
 
@@ -87,12 +99,37 @@ stay as they were.
   Re-doing a change makes the Admin the contributor.
 * `unverifiable_pending_access`: the same options. Approval is the way out for legacy rows.
 
-`approve_pending_access(actor, target)` (Admin or trusted actor, not for oneself, only while
-`joined_at` is empty) writes one `approved` audit entry for the level and one per stored
-override, then returns. Those entries make the Admin answer for everything before them. An
+`approve_pending_access(actor, target, expected_sequence)` (Admin or trusted actor, not for
+oneself, only while `joined_at` is empty) writes one `approved` audit entry for the level and one
+per stored override, then returns.
+
+**The approval is of the history that was reviewed.** `pending_access_version(target)` is the
+sequence number of the member's latest log entry (0 when there is none). The Admin reads it with
+the history and passes it back as `expected_sequence`. Inside the approval, under the company
+lock, it is compared with the latest entry; if anything was logged meanwhile (a grant, a level
+change, another approval, a status change) the call fails with `stale_approval`, writes nothing,
+and the Admin reviews again. No change can be approved unseen. Writers all take the same company
+lock, so the comparison and the approval are one atomic step; the version is not itself a lock. Those entries make the Admin answer for everything before them. An
 Admin who later leaves or is deactivated stops vouching, and the activation is blocked again
 until someone approves again. The Django admin has no screen for this; it goes through the
 service.
+
+## The starting level
+
+A membership can start at any level (invitations may create an Admin), and the log must say so,
+or an Admin-level start has no explanation. `record_membership_created(actor, target)` writes a
+`created` entry (old `""`, new the level) as the member's first and only entry, for a pending
+member that never activated. The actor must be an Admin or trusted, so a manager cannot make one.
+Every creation path calls it right after inserting the row (the Django admin add form does, as
+the operator when they hold the operator permission, otherwise as the system; Invitations must
+too). Replay then starts from that level: User and Read Only need nobody's authority, an Admin
+start is the creator's act and counts only while they are still an active Admin. Because the
+start is recorded, an unlogged change of level afterwards no longer looks like the start and is
+caught as unverifiable.
+
+A membership without a record (older ones, or a creator that did not call it) is still handled
+by inference: a User or Read Only start works, an Admin start needs an approval. Activation
+checks are never bypassed for Admin-created memberships; only the baseline is made explicit.
 
 ## Engineering decisions (not LEO behaviour; change if wanted)
 
@@ -102,13 +139,43 @@ service.
 * A grant that gives nothing at activation does not block; if a later level change wakes it,
   that change is authorized then.
 * Account deactivation (`User.is_active`) disables a vouching contributor and an acting actor.
+* A contributor's authority is what they hold now, with their retired permissions counted as the
+  lower of "ignored" and "in force" (the same rule as the write-time ceiling). A manager whose
+  authority over a code came only from a grant of that code therefore cannot vouch while the code
+  is retired: activation is refused until the code returns or an Admin approves. Conservative on
+  purpose, and the only false refusal this causes is temporary.
 
-## Schema
+## Schema and rolling it back
 
-`access.0002_changelog_sequence_and_approval`, schema only: nullable `sequence` column, unique
-`(target, sequence)`, the new `approved` kind in the two check constraints. Existing rows keep
-NULL sequence, which is why they are unverifiable. **Run `manage.py migrate` on the development
-database yourself; it was not run from here.** Reversible; covered by the rollback tests.
+* `access.0002_changelog_sequence_and_approval`: nullable `sequence` column, unique
+  `(target, sequence)`, the `approved` kind in the two check constraints. Existing rows keep NULL
+  sequence, which is why they are unverifiable.
+* `access.0003_approval_rollback_guard`: no schema change. Its reverse step refuses while any
+  `approved` row exists.
+* `access.0004_changelog_created_kind`: the `created` kind in the two check constraints. Its
+  reverse step refuses while any `created` row exists.
+
+**Run `manage.py migrate` on the development database yourself; it was not run from here.**
+
+The audit log is append-only (ORM guard and PostgreSQL trigger), so `approved` and `created`
+rows can never be deleted or edited, and the older constraints reject them. Rolling back is
+therefore possible only while no such row exists, and is refused with a message otherwise:
+
+| Rollback | Possible when | What happens |
+|---|---|---|
+| 0004 -> 0003 | no `created` row exists (approvals do not matter) | drops the `created` kind only; the log, sequence numbers included, is untouched |
+| 0003 -> 0002 (or lower) | no `approved` row exists | nothing changes by itself; it only guards |
+| 0002 -> 0001 | no approval and no `created` row; **also** needs 0004 and 0003 undone first, which `migrate access 0001_initial` does in order | drops `sequence` and the constraint. The order numbers are lost for good: after re-applying, every row has NULL sequence and is unverifiable until approved |
+
+If a rollback is refused, nothing in the log changed. Each migration is its own transaction, so a
+refusal at 0003 still leaves a successful undo of 0004 in place (the next `migrate access` redoes
+it). **Recovery:** stay on the newer schema (`manage.py migrate access` to return to the latest);
+the old schema cannot hold these rows. If a rollback is unavoidable, restore a database backup
+taken before the approvals or creation records were written; do not delete log rows, the trigger
+exists to stop exactly that. (A database where only 0002 was applied, without 0003, and holding
+approvals, would fail the rollback at the constraint instead, inside its transaction and with
+nothing lost. Apply the three migrations together.) Tested before and after such rows exist
+(`test_pg_rollback.py`).
 
 ## Concurrency
 
@@ -141,6 +208,8 @@ The fix cannot repair data written earlier. Review, preferably with the change l
   (including on retired permissions), which previously were never checked.
 * Pending memberships that have any history: they will need approval or re-doing.
 * Rows with NULL `sequence` (all rows before `access.0002`) on members who are still pending.
+* Pending memberships without a `created` entry that were created at the Admin level: these
+  need an approval.
 * Active members whose `joined_at` is NULL: removing and re-activating them counts as a first
   activation.
 * Active members already escalated stay escalated; remove the grant or level through the services.

@@ -11,16 +11,20 @@ genuinely overlap and says how:
 Nothing waits on a timer to create an overlap.
 """
 
+import time
+
 import pytest
-from django.db import transaction
+from django.db import IntegrityError, transaction
 
 from apps.access import catalog_sync, registry, resolver, services
 from apps.access.actors import Actor
 from apps.access.exceptions import AccessValidationError
-from apps.access.models import AccessChangeLog, MembershipPermission
+from apps.access.models import AccessChangeLog, MembershipPermission, Permission
 from apps.access.services import (
     OverrideSpec,
-    approve_pending_access,
+    approve_pending_access as _approve,
+    record_membership_created,
+    pending_access_version,
     change_access_level,
     clear_permission_override,
     set_membership_status,
@@ -78,9 +82,12 @@ LOSSES = {
 }
 
 
-def race(harness, first, second):
-    """Stop ``first`` holding the company lock; ``second`` must block on it; then finish both."""
-    holder, gate = harness.start_paused("first", first, services, "_log", when="before")
+def race(harness, first, second, at="_log"):
+    """
+    Stop ``first`` holding the company lock (just before ``services.<at>``); ``second``
+    must block on it, as PostgreSQL itself reports; then finish both.
+    """
+    holder, gate = harness.start_paused("first", first, services, at, when="before")
     waiter = harness.start("second", second)
     harness.wait_blocked(waiter, holder)
     gate.open()
@@ -181,7 +188,9 @@ def test_admin_and_manager_change_the_same_pending_member(harness, team):
 
 def test_an_approval_and_a_manager_change_are_serialised(harness, team):
     start = baseline()
-    approve = lambda: approve_pending_access(Actor.api(team["admin"]), team["pending"].pk)
+    approve = lambda: _approve(
+        Actor.api(team["admin"]), team["pending"].pk, pending_access_version(team["pending"])
+    )
     grant = lambda: set_permission_override(
         manager(team), team["pending"].pk, OverrideSpec(DELETE, "grant")
     )
@@ -287,3 +296,348 @@ def test_the_write_time_verdict_does_not_depend_on_the_catalog(harness, team):
     assert not worker.done.is_set()
     gate.open()
     assert code(worker.outcome()[1]) == "exceeds_grant_ceiling"
+
+
+# =====================================================================
+# Review follow-up: approval precondition, sequence allocation, starting level
+# =====================================================================
+
+STALE = "stale_approval"
+
+
+def version(team):
+    return pending_access_version(team["pending"])
+
+
+def approver(team, who="admin", reviewed=None):
+    reviewed = version(team) if reviewed is None else reviewed
+    return lambda: _approve(Actor.api(team[who]), team["pending"].pk, reviewed)
+
+
+def needs_approval(team):
+    """A manager's grant whose maker has since left: activation is blocked until approved."""
+    granted_by_manager(team)
+    LOSSES["status"](team, DELETE)
+
+
+def kinds_of(team):
+    return list(
+        AccessChangeLog.objects.filter(target=team["pending"])
+        .order_by("sequence")
+        .values_list("kind", flat=True)
+    )
+
+
+def wait_all_blocked(harness, workers):
+    """Every worker is waiting on a lock, as PostgreSQL reports it (or is already done)."""
+    for worker in workers:
+        deadline = time.monotonic() + 30
+        while not harness.blockers(worker):
+            assert not worker.done.is_set(), f"{worker.name} finished instead of waiting"
+            assert time.monotonic() < deadline, f"{worker.name} never waited"
+            time.sleep(0.01)  # poll pacing only
+
+
+# --- the version is checked under the lock ---------------------------------------
+
+
+def test_a_manager_change_committing_between_review_and_approval_makes_it_stale(harness, team):
+    reviewed = version(team)
+    start = baseline()
+    done, (_, error) = race(
+        harness,
+        lambda: set_permission_override(manager(team), team["pending"].pk, OverrideSpec(DELETE, "grant")),
+        approver(team, reviewed=reviewed),
+    )
+    assert code(error) == STALE
+    check_invariants(start, [done])
+    assert kinds_of(team) == ["grant"]  # not even one approval row
+    # A fresh review sees the grant and can approve it.
+    assert approver(team)().changed and activate(team)().changed
+
+
+def test_an_approval_committing_before_a_manager_change_covers_only_what_was_reviewed(harness, team):
+    reviewed = version(team)
+    start = baseline()
+    done, (result, error) = race(
+        harness,
+        approver(team, reviewed=reviewed),
+        lambda: set_permission_override(manager(team), team["pending"].pk, OverrideSpec(DELETE, "grant")),
+    )
+    assert error is None
+    check_invariants(start, [done, result])
+    assert kinds_of(team) == ["approved", "grant"]  # the grant came after: judged on its own
+    LOSSES["status"](team, DELETE)
+    assert code(_activation_error(team)) == BLOCKED  # the approval did not cover it
+
+
+def _activation_error(team):
+    try:
+        activate(team)()
+    except AccessValidationError as exc:
+        return exc
+    return None
+
+
+def test_a_level_change_committing_between_review_and_approval_makes_it_stale(harness, team):
+    reviewed = version(team)
+    start = baseline()
+    done, (_, error) = race(
+        harness,
+        lambda: change_access_level(Actor.api(team["admin2"]), team["pending"].pk, "read_only"),
+        approver(team, reviewed=reviewed),
+    )
+    assert code(error) == STALE
+    check_invariants(start, [done])
+    assert kinds_of(team) == ["access_level"]
+
+
+def test_an_approval_committing_before_a_level_change(harness, team):
+    start = baseline()
+    done, (result, error) = race(
+        harness,
+        approver(team),
+        lambda: change_access_level(Actor.api(team["admin2"]), team["pending"].pk, "read_only"),
+    )
+    assert error is None
+    check_invariants(start, [done, result])
+    assert kinds_of(team) == ["approved", "access_level"]
+
+
+def test_two_approvals_of_the_same_review_only_one_wins(harness, team):
+    needs_approval(team)
+    reviewed = version(team)
+    start = baseline()
+    done, (_, error) = race(
+        harness, approver(team, "admin", reviewed), approver(team, "admin2", reviewed)
+    )
+    assert code(error) == STALE
+    check_invariants(start, [done])
+    assert AccessChangeLog.objects.filter(target=team["pending"], kind="approved").count() == 2
+
+
+# --- approval against activation, both orders --------------------------------------
+
+
+def test_an_approval_committing_before_an_activation_lets_it_through(harness, team):
+    needs_approval(team)
+    start = baseline()
+    done, (result, error) = race(harness, approver(team), activate(team))
+    assert error is None  # the activation waited, then saw the approval
+    check_invariants(start, [done, result])
+    assert status(team) == "active" and holds(team, DELETE)
+
+
+def test_an_activation_committing_before_an_approval_is_refused_and_changes_nothing(harness, team):
+    needs_approval(team)
+    reviewed = version(team)
+    start = baseline()
+    holder, gate = harness.start_paused(
+        "first", activate(team), services, "_assert_pending_access_authorized", when="before"
+    )
+    waiter = harness.start("second", approver(team, reviewed=reviewed))
+    harness.wait_blocked(waiter, holder)
+    gate.open()
+    assert code(holder.outcome()[1]) == BLOCKED
+    assert waiter.result().changed  # a refusal wrote nothing, so the version is still current
+    check_invariants(start, [waiter.result()])
+    assert status(team) == "pending"
+    assert activate(team)().changed
+
+
+# --- approval against the approver losing the Admin level -------------------------
+
+
+def demote(team, who="admin2", by="admin"):
+    return lambda: change_access_level(Actor.api(team[by]), team[who].pk, "user")
+
+
+def test_a_demotion_committing_before_an_approval_refuses_it(harness, team):
+    needs_approval(team)
+    start = baseline()
+    done, (_, error) = race(harness, demote(team), approver(team, "admin2"))
+    assert code(error) == "not_authorized"  # the approver is re-read after the company lock
+    check_invariants(start, [done])
+    assert not AccessChangeLog.objects.filter(kind="approved").exists()
+
+
+def test_an_approval_committing_before_a_demotion_stops_counting_afterwards(harness, team):
+    needs_approval(team)
+    start = baseline()
+    done, (result, error) = race(harness, approver(team, "admin2"), demote(team))
+    assert error is None
+    check_invariants(start, [done, result])
+    assert code(_activation_error(team)) == BLOCKED  # the approver is no longer an Admin
+    assert approver(team, "admin")().changed and activate(team)().changed
+
+
+# --- the starting level is recorded exactly once, first --------------------------------
+
+
+@pytest.fixture
+def invitee(team):
+    team["pending"] = team["member"](team["c1"], "invitee@example.com", "read_only", status="pending")
+    return team["pending"]
+
+
+def record(team):
+    return lambda: record_membership_created(Actor.api(team["admin"]), team["pending"].pk)
+
+
+def test_a_record_committing_before_a_manager_change_comes_first(harness, team, invitee):
+    start = baseline()
+    done, (result, error) = race(
+        harness, record(team),
+        lambda: set_permission_override(manager(team), invitee.pk, OverrideSpec(DELETE, "deny")),
+    )
+    assert error is None
+    check_invariants(start, [done, result])
+    assert list(
+        AccessChangeLog.objects.filter(target=invitee).order_by("sequence")
+        .values_list("kind", "sequence")
+    ) == [("created", 1), ("deny", 2)]
+    assert activate(team)().changed
+
+
+def test_a_manager_change_committing_before_a_record_refuses_the_record(harness, team, invitee):
+    start = baseline()
+    done, (_, error) = race(
+        harness,
+        lambda: set_permission_override(manager(team), invitee.pk, OverrideSpec(DELETE, "deny")),
+        record(team),
+    )
+    assert code(error) == "not_new"
+    check_invariants(start, [done])
+    assert kinds_of(team) == ["deny"]
+
+
+def test_two_records_for_the_same_membership_only_one_is_written(harness, team, invitee):
+    start = baseline()
+    done, (_, error) = race(harness, record(team), record(team))
+    assert code(error) == "not_new"
+    check_invariants(start, [done])
+    assert kinds_of(team) == ["created"]
+
+
+# --- sequence allocation ---------------------------------------------------------------
+
+
+def test_concurrent_writers_number_their_entries_uniquely_and_without_gaps(harness, team):
+    pk = team["pending"].pk
+    calls = [
+        lambda: set_permission_override(Actor.api(team["admin"]), pk, OverrideSpec("leads.edit", "deny")),
+        lambda: set_permission_override(Actor.api(team["admin2"]), pk, OverrideSpec("leads.view", "deny")),
+        lambda: set_permission_override(manager(team), pk, OverrideSpec(DELETE, "grant")),
+        lambda: set_permission_override(SYSTEM, pk, OverrideSpec("support.use", "deny")),
+        lambda: set_permission_override(Actor.api(team["admin"]), pk, OverrideSpec("leads.create", "deny")),
+        lambda: set_permission_override(Actor.api(team["admin2"]), pk, OverrideSpec("ai.bot", "deny")),
+    ]
+    start = baseline()
+    holder, gate = harness.start_paused("first", calls[0], services, "_log", when="before")
+    waiters = [harness.start(f"w{i}", call) for i, call in enumerate(calls[1:])]
+    wait_all_blocked(harness, waiters)  # all six are in the lock queue at once
+    assert not any(w.done.is_set() for w in waiters)
+    gate.open()
+    results = [holder.result()] + [w.result() for w in waiters]
+    sequences = list(
+        AccessChangeLog.objects.filter(target_id=pk).values_list("sequence", flat=True)
+    )
+    assert sorted(sequences) == list(range(1, len(calls) + 1))  # unique, no gaps, no NULL
+    check_invariants(start, results)
+    # And it is the order they were written in: created_at never goes backwards.
+    stamps = list(
+        AccessChangeLog.objects.filter(target_id=pk).order_by("sequence").values_list("created_at", flat=True)
+    )
+    assert stamps == sorted(stamps)
+
+
+def test_a_rolled_back_write_leaves_no_gap(team):
+    """The number comes from the same INSERT, so a rollback takes it with it."""
+    pk = team["pending"].pk
+    set_permission_override(SYSTEM, pk, OverrideSpec("leads.edit", "deny"))
+    with pytest.raises(RuntimeError):
+        with transaction.atomic():
+            set_permission_override(SYSTEM, pk, OverrideSpec("leads.view", "deny"))
+            raise RuntimeError("the caller's transaction fails after the entry was written")
+    set_permission_override(SYSTEM, pk, OverrideSpec("leads.create", "deny"))
+    assert sorted(
+        AccessChangeLog.objects.filter(target_id=pk).values_list("sequence", flat=True)
+    ) == [1, 2]
+
+
+def log_row(team, **fields):
+    row = dict(
+        company_id=team["c1"].pk, target=team["pending"], source="system", kind="deny",
+        permission=Permission.objects.get(code="leads.edit"), old_value="", new_value="deny",
+    )
+    row.update(fields)
+    with transaction.atomic():
+        return AccessChangeLog.objects.create(**row)
+
+
+def test_the_database_refuses_a_duplicate_sequence_but_allows_legacy_nulls(team):
+    log_row(team, sequence=1)
+    with pytest.raises(IntegrityError):
+        log_row(team, sequence=1)
+    log_row(team, sequence=None)
+    log_row(team, sequence=None)  # several unordered legacy rows are fine
+    log_row(team, sequence=1, target=team["user"])  # per target
+
+
+@pytest.mark.parametrize("kind, permission", [("approved", False), ("approved", True), ("created", False)])
+def test_the_database_accepts_the_new_kinds(team, kind, permission):
+    row = log_row(team, kind=kind, sequence=7,
+                  permission=Permission.objects.get(code="leads.edit") if permission else None)
+    assert row.pk
+
+
+@pytest.mark.parametrize(
+    "kind, with_permission", [("created", True), ("grant", False), ("whatever", False)]
+)
+def test_the_database_refuses_inconsistent_kinds(team, kind, with_permission):
+    permission = Permission.objects.get(code="leads.edit") if with_permission else None
+    with pytest.raises(IntegrityError):
+        log_row(team, sequence=3, kind=kind, permission=permission)
+
+
+def test_the_audit_log_stays_append_only(team):
+    row = log_row(team, kind="created", permission=None, sequence=5)
+    with pytest.raises(Exception):
+        with transaction.atomic():
+            sql("UPDATE access_accesschangelog SET new_value = 'x' WHERE id = %s", [row.pk])
+    with pytest.raises(Exception):
+        with transaction.atomic():
+            sql("DELETE FROM access_accesschangelog WHERE id = %s", [row.pk])
+
+
+# --- catalog retirement and reactivation against activation -----------------------------
+
+
+def test_a_retired_grant_blocks_while_retired_and_passes_when_it_returns(harness, team):
+    granted_by_manager(team)
+    catalog_sync.sync([d for d in registry.all_definitions() if d.code != DELETE])
+    assert code(_activation_error(team)) == BLOCKED  # the manager's own grant is dormant too
+    catalog_sync.sync(allow_reactivate=True)
+    assert activate(team)().changed and holds(team, DELETE)
+
+
+def test_a_reactivation_committing_before_the_contributors_are_read(harness, team):
+    granted_by_manager(team)
+    catalog_sync.sync([d for d in registry.all_definitions() if d.code != DELETE])
+    activation, gate = hold(harness, activate(team), "_contributor_facts", "before")
+    harness.start("sync", lambda: catalog_sync.sync(allow_reactivate=True)).result()
+    assert not activation.done.is_set()
+    gate.open()
+    assert activation.outcome()[1] is None  # it read the catalog as it is now: the grant stands
+    assert status(team) == "active"
+
+
+def test_a_reactivation_committing_after_the_contributors_are_read(harness, team):
+    granted_by_manager(team)
+    catalog_sync.sync([d for d in registry.all_definitions() if d.code != DELETE])
+    activation, gate = hold(harness, activate(team), "_contributor_facts", "after")
+    harness.start("sync", lambda: catalog_sync.sync(allow_reactivate=True)).result()
+    assert not activation.done.is_set()
+    gate.open()
+    assert code(activation.outcome()[1]) == BLOCKED  # one snapshot: it saw it retired
+    assert status(team) == "pending"

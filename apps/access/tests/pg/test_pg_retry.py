@@ -83,10 +83,28 @@ def deadlocked(harness, svc, service_call, *, held_row=None, then=None):
     return other, service, waiting
 
 
+def make_pending(member):
+    """A never-activated member with one stored grant (so activation really replays)."""
+
+    def setup():
+        CompanyMembership.objects.filter(pk=member.pk).update(status="pending", joined_at=None)
+        services.set_permission_override(SYSTEM, member, GRANT)
+
+    return setup
+
+
 # name: (module, per-attempt function, setup, call, audit rows expected)
 def cases(svc, role):
     member = svc["user"]
     return {
+        # Approval and the first-activation check, both under the company lock.
+        "approve_pending_access": (
+            services, "_open", make_pending(member),
+            lambda: services.approve_pending_access(
+                SYSTEM, member, services.pending_access_version(member)), 2),
+        "activate_pending_member": (
+            services, "_open", make_pending(member),
+            lambda: services.set_membership_status(SYSTEM, member, "active"), 1),
         "change_access_level": (
             services, "_open", None,
             lambda: services.change_access_level(SYSTEM, member, "read_only"), 1),
@@ -116,7 +134,7 @@ def cases(svc, role):
 NAMES = [
     "change_access_level", "set_membership_status", "set_permission_overrides",
     "set_permission_override", "clear_permission_override", "assign_job_role",
-    "unassign_job_role",
+    "unassign_job_role", "approve_pending_access", "activate_pending_member",
 ]
 
 
@@ -159,6 +177,10 @@ def test_a_real_deadlock_is_retried_and_succeeds(harness, svc, roles, monkeypatc
         "clear_permission_override": member.permission_overrides.count() == 0,
         "assign_job_role": MembershipJobRole.objects.count() == 1,
         "unassign_job_role": MembershipJobRole.objects.count() == 0,
+        "approve_pending_access": services.AccessChangeLog.objects.filter(
+            target=member, kind="approved"
+        ).count() == 2,
+        "activate_pending_member": member.status == "active" and member.joined_at is not None,
     }[name]
     evidence(f"real deadlock {name}: retried, attempts=2")
 

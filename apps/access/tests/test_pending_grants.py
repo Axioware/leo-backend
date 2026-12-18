@@ -17,7 +17,8 @@ from apps.access.exceptions import AccessDenied, AccessValidationError
 from apps.access.models import AccessChangeLog, MembershipPermission, Permission
 from apps.access.services import (
     OverrideSpec,
-    approve_pending_access,
+    approve_pending_access as _approve,
+    pending_access_version,
     change_access_level,
     clear_permission_override,
     set_membership_status,
@@ -44,6 +45,11 @@ def deny(code):
 def team(svc):
     svc["pending"] = svc["member"](svc["c1"], "pending@example.com", "user", status="pending")
     return svc
+
+
+def approve_pending_access(actor, target):
+    """Approve exactly the history as it is now (what an Admin who just reviewed it does)."""
+    return _approve(actor, target, pending_access_version(target))
 
 
 def api(team, who):

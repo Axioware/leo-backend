@@ -32,7 +32,7 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     loader = MigrationLoader(connection)
     on_disk = {f"{a}.{n}" for a, n in loader.graph.nodes}
     assert set(applied_order()) == on_disk
-    assert len(on_disk) == 24
+    assert len(on_disk) == 26
     assert pending_forward() == []
 
 

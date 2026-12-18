@@ -321,7 +321,7 @@ def check_invariants(start, results):
     for (pk, code), value in start["overrides"].items():
         state[pk, code] = _fmt(value)
     for log in logs:
-        if log.kind == "approved":  # records state, changes nothing
+        if log.kind in ("approved", "created"):  # records state, changes nothing
             continue
         key = (log.target_id, log.permission.code if log.permission else log.kind)
         assert state.get(key, "") == log.old_value, f"broken audit chain at {key}: {log.kind}"
