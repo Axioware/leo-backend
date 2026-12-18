@@ -14,10 +14,14 @@ from apps.access.services import (
     change_access_level,
     clear_permission_override,
     pending_access_version,
+    review_pending_access,
     record_membership_created,
     set_membership_status,
     set_permission_override,
 )
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
 from apps.accounts.models import CompanyMembership
 
 from .test_pending_grants import (  # noqa: F401  (team is a fixture)
@@ -387,3 +391,66 @@ def test_legacy_pending_members_without_a_record_are_handled_as_before(team):
     assert refused(lambda: activate(team)) == BLOCKED
     legacy = team["member"](team["c1"], "legacy@example.com", "user", status="pending")
     assert set_membership_status(api(team, "admin"), legacy, "active").changed  # nothing to explain
+
+
+# --- the review snapshot: version and history from one statement ------------------------
+
+
+def review(team, target="pending"):
+    return review_pending_access(team["c1"].pk, team[target])
+
+
+def test_a_review_returns_the_history_and_the_version_together(team):
+    assert review(team).version == 0 and review(team).entries == ()
+    give_manager(team, grant("leads.delete"))
+    set_permission_override(api(team, "manager"), team["pending"], grant("leads.delete"))
+    change_access_level(api(team, "admin"), team["pending"], "read_only")
+    result = review(team)
+    assert result.version == 2 == pending_access_version(team["pending"])
+    assert [(e.sequence, e.kind, e.permission) for e in result.entries] == [
+        (1, "grant", "leads.delete"), (2, "access_level", None),
+    ]
+    assert (result.entries[0].old_value, result.entries[0].new_value) == ("", "grant")
+    assert result.entries[0].actor_id == team["manager"].pk and result.entries[0].source == "api"
+
+
+def test_a_review_is_one_statement(team):
+    give_manager(team, grant("leads.delete"))
+    set_permission_override(api(team, "manager"), team["pending"], grant("leads.delete"))
+    with CaptureQueriesContext(connection) as queries:
+        result = review(team)
+    assert len(queries) == 1 and result.version == 1  # version and history: the same rows
+
+
+def test_the_version_is_always_taken_from_the_returned_entries(team):
+    for code in ("leads.edit", "leads.view", "ai.bot"):
+        set_permission_override(api(team, "admin"), team["pending"], deny(code))
+        result = review(team)
+        assert result.version == max(e.sequence for e in result.entries) == len(result.entries)
+
+
+def test_a_review_puts_unordered_legacy_rows_first_and_keeps_them_out_of_the_version(team):
+    legacy_grant(team)  # a row and an entry with no sequence
+    set_permission_override(api(team, "admin"), team["pending"], deny("leads.edit"))
+    result = review(team)
+    assert [e.sequence for e in result.entries] == [None, 1]
+    assert result.version == 1 == pending_access_version(team["pending"])
+    only_legacy = review(team, "user")
+    assert only_legacy.entries == () and only_legacy.version == 0
+
+
+def test_a_review_is_scoped_to_the_company(team):
+    assert refused(lambda: review_pending_access(team["c2"].pk, team["pending"])) == "target_not_found"
+    set_permission_override(api(team, "admin"), team["pending"], deny("leads.edit"))
+    # Another company's id never returns this member's rows, with or without history.
+    assert refused(lambda: review_pending_access(team["c2"].pk, team["pending"])) == "target_not_found"
+    assert review_pending_access(team["c1"].pk, team["pending"].pk).version == 1
+
+
+def test_a_review_version_approves_and_goes_stale_like_any_other(team):
+    manager_grant(team)
+    seen = review(team)
+    assert approve_pending_access(api(team, "admin"), team["pending"], seen.version).changed
+    after = review(team)
+    assert after.version == seen.version + 2 and [e.kind for e in after.entries[-2:]] == ["approved"] * 2
+    assert refused(lambda: approve_pending_access(api(team, "admin2"), team["pending"], seen.version)) == STALE

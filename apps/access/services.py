@@ -52,7 +52,7 @@ architecture test fails the build if application code does that.
 from dataclasses import dataclass, field
 
 from django.db import connection, transaction
-from django.db.models import Max, Subquery, Value
+from django.db.models import F, Max, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -542,11 +542,71 @@ def _assert_pending_access_authorized(target):
 def pending_access_version(target):
     """
     The version of a member's access history: the sequence number of its latest
-    change-log entry (0 if none). An Admin reads this together with the history
-    they review and hands it back to ``approve_pending_access``. Not locked: it
-    is only meaningful as the value to compare later, under the lock.
+    change-log entry (0 if none), as a bare number. Not locked: it is only
+    meaningful as the value to compare later, under the lock. To review a history
+    use ``review_pending_access``, which returns the version and the history from
+    one query; a version read in a separate call can straddle a change.
     """
     return _latest_sequence(getattr(target, "pk", target))
+
+
+@dataclass(frozen=True)
+class ReviewEntry:
+    """One audit entry as an Admin reviews it. ``sequence`` is None for older, unordered rows."""
+
+    id: object
+    sequence: object
+    kind: str
+    permission: object  # the permission code, or None
+    old_value: str
+    new_value: str
+    source: str
+    actor_id: object
+    operator_id: object
+    created_at: object
+
+
+@dataclass(frozen=True)
+class PendingAccessReview:
+    """
+    What an Admin reviews before approving, and the version to hand back. Both come
+    from ONE query, so they are the same snapshot: ``version`` is the highest
+    ``sequence`` among ``entries`` (0 if none are ordered), never a number from a
+    different moment. ``entries`` run oldest first: unordered legacy rows first
+    (by time), then by sequence.
+    """
+
+    version: int
+    entries: tuple
+
+
+def review_pending_access(company_id, target):
+    """
+    The history of a never-activated member and its version, from one statement
+    (one snapshot under READ COMMITTED), for use with ``approve_pending_access``.
+
+    Take the version from here, not from a separate ``pending_access_version``
+    call: two reads can straddle a change. Takes no lock, so it never blocks a
+    writer; anything committed after the statement makes the approval stale, which
+    is the point of the version. Scoped to ``company_id``: a member of another
+    company is ``target_not_found``, and no other company's rows are read.
+    """
+    target_id = getattr(target, "pk", target)
+    rows = list(
+        AccessChangeLog.objects.filter(company_id=company_id, target_id=target_id)
+        .order_by(F("sequence").asc(nulls_first=True), "created_at", "pk")
+        .values_list(
+            "pk", "sequence", "kind", "permission__code", "old_value", "new_value",
+            "source", "actor_id", "operator_id", "created_at",
+        )
+    )
+    if not rows and not CompanyMembership.objects.filter(
+        pk=target_id, company_id=company_id
+    ).exists():
+        raise AccessValidationError("target_not_found", "No such membership in this company.")
+    entries = tuple(ReviewEntry(*row) for row in rows)
+    version = max((e.sequence for e in entries if e.sequence is not None), default=0)
+    return PendingAccessReview(version, entries)
 
 
 def _latest_sequence(target_id):

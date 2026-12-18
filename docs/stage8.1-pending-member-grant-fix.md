@@ -72,7 +72,7 @@ A contributor vouches only when, at activation time:
 | platform operator without a membership | operator's user account is active |
 | platform operator with a membership | account is active |
 | API actor who is an active Admin | membership ACTIVE and account active |
-| API actor, not Admin | membership ACTIVE, account active, holds `team.manage_access`, holds at least the step's value (a retired permission still counts), and the permission is not Admin-grant-only |
+| API actor, not Admin | membership ACTIVE, account active, holds `team.manage_access`, holds at least the step's value (judged as in "Retired permissions" below), and the permission is not Admin-grant-only |
 | anyone, for an approval or an Admin-level step | only an Admin |
 
 Their membership, account and overrides are read in one statement (`_contributor_facts`), so
@@ -103,9 +103,15 @@ stay as they were.
 oneself, only while `joined_at` is empty) writes one `approved` audit entry for the level and one
 per stored override, then returns.
 
-**The approval is of the history that was reviewed.** `pending_access_version(target)` is the
-sequence number of the member's latest log entry (0 when there is none). The Admin reads it with
-the history and passes it back as `expected_sequence`. Inside the approval, under the company
+**The approval is of the history that was reviewed.** The Admin gets the history **and** its
+version from `review_pending_access(company_id, target)`, which returns both from one query
+(`PendingAccessReview.version` and `.entries`, oldest first, legacy unordered rows first). The
+version is the highest `sequence` among the very rows returned, so the two are the same snapshot
+and no change can fall between them. It takes no lock, is scoped to the company (a member of
+another company is `target_not_found`), and passes the version back as `expected_sequence`.
+`pending_access_version(target)` still exists and returns the same number as a bare, separately
+read value; do not pair it with a separately read history, because two reads can straddle a
+change. Inside the approval, under the company
 lock, it is compared with the latest entry; if anything was logged meanwhile (a grant, a level
 change, another approval, a status change) the call fails with `stale_approval`, writes nothing,
 and the Admin reviews again. No change can be approved unseen. Writers all take the same company
@@ -139,11 +145,15 @@ checks are never bypassed for Admin-created memberships; only the baseline is ma
 * A grant that gives nothing at activation does not block; if a later level change wakes it,
   that change is authorized then.
 * Account deactivation (`User.is_active`) disables a vouching contributor and an acting actor.
-* A contributor's authority is what they hold now, with their retired permissions counted as the
-  lower of "ignored" and "in force" (the same rule as the write-time ceiling). A manager whose
-  authority over a code came only from a grant of that code therefore cannot vouch while the code
-  is retired: activation is refused until the code returns or an Admin approves. Conservative on
-  purpose, and the only false refusal this causes is temporary.
+* Retired permissions. For the member being activated, a retired permission's stored overrides
+  count as in force (they return with the permission). For a contributor's own authority the rule
+  is the same as the write-time ceiling: what they hold is the lower of "retired overrides ignored"
+  and "retired overrides in force". So a manager whose authority over a code came only from a grant
+  of that code **cannot vouch while that permission remains retired**, and the activation stays
+  blocked (`unauthorized_pending_grant`) until the permission returns to the registry (a sync that
+  reactivates it) or an Admin approves the access. Authority that comes from the manager's level,
+  or from a permission that is not retired, is unaffected. This is conservative on purpose; the
+  refusal is temporary and never changes anything stored.
 
 ## Schema and rolling it back
 
@@ -187,16 +197,27 @@ activation sees it wholly or not at all. A catalog sync and an account deactivat
 that lock, but `_contributor_facts` reads in a single statement: the change either committed
 before the statement (activation refuses) or it did not (activation proceeds, as if it ran
 first). An uncommitted change neither blocks nor counts. Deadlock retry covers activation and
-`approve_pending_access`; refusals are not retried.
+`approve_pending_access`; refusals are not retried. `review_pending_access` is one lock-free read: it adds no lock and changes no lock order.
 
 ## Tests
 
-* `apps/access/tests/test_pending_grants.py`, `test_pending_retry.py`: policy, every review
-  finding, Django admin activation, approval, retry.
+* `apps/access/tests/test_pending_grants.py`, `test_pending_retry.py`: policy, every first-review
+  finding, Django admin activation, approval, retry (simulated deadlocks).
+* `apps/access/tests/test_pending_followup.py`: the approval precondition (`stale_approval`), the
+  review snapshot (one statement, ordering, legacy rows, company scope), codes the registry lacks,
+  and the recorded starting level (`record_membership_created`).
 * `apps/access/tests/pg/test_pg_pending_grants.py`: races on separate connections. Overlap is
   forced by holding the first call before its first audit write (or around
   `_contributor_facts`) and waiting until PostgreSQL reports the second call blocked on it, or
-  until the other commit has finished; nothing relies on timing.
+  until the other commit has finished; nothing relies on timing. Includes approval against
+  changes, activation, demotion and level changes in both orders, gapless sequence numbers under
+  six queued writers, the database constraints, catalog retirement and reactivation, and the
+  review snapshot: a reader takes snapshots while writers commit and every one must be exactly
+  entries 1..version.
+* `apps/access/tests/pg/test_pg_rollback.py`: rollback of `access.0004`, `0003` and `0002` with
+  and without `approved` / `created` rows (refusals change nothing).
+* `apps/access/tests/pg/test_pg_retry.py`: real deadlocks against `approve_pending_access` and the
+  first-activation check, retried with one set of audit rows.
 
 ## Historical cleanup (review offline; nothing here was run against any database)
 
@@ -219,4 +240,19 @@ The fix cannot repair data written earlier. Review, preferably with the change l
 ## Not covered
 
 * The Django admin cannot edit overrides or approve; there is no access-management API yet.
-* Stage 9 (invitations) must activate through `set_membership_status` and expect both refusal codes.
+
+## Notes for Stage 9 (invitations)
+
+* **Creation:** insert the membership pending, then call `record_membership_created(actor, target)`
+  in the same transaction. The actor must be an Admin (or trusted); it records the starting
+  access level, including an Admin start, and is refused once the member has any history. Without
+  it, a User or Read Only start still works by inference and an Admin start needs an approval.
+  Nothing enforces the call: add a test that every creation site makes it.
+* **Activation:** go through `set_membership_status`. Expect `unauthorized_pending_grant` and
+  `unverifiable_pending_access` when an invitation is accepted, and show them to an Admin.
+* **Resolving a block:** an Admin calls `review_pending_access(company_id, target)`, reads
+  the entries, and passes `version` as `expected_sequence` to
+  `approve_pending_access(actor, target, expected_sequence)`. If anything was logged for the member
+  since (a grant, a level or status change, another approval) the call fails with `stale_approval`,
+  writes nothing, and the Admin must review again. Do not read the version and the history
+  separately.

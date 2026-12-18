@@ -11,6 +11,7 @@ genuinely overlap and says how:
 Nothing waits on a timer to create an overlap.
 """
 
+import threading
 import time
 
 import pytest
@@ -25,6 +26,7 @@ from apps.access.services import (
     approve_pending_access as _approve,
     record_membership_created,
     pending_access_version,
+    review_pending_access,
     change_access_level,
     clear_permission_override,
     set_membership_status,
@@ -32,7 +34,7 @@ from apps.access.services import (
 )
 from apps.accounts.models import CompanyMembership, User
 
-from .concurrency import baseline, check_invariants
+from .concurrency import baseline, check_invariants, evidence, sql
 
 pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 
@@ -641,3 +643,78 @@ def test_a_reactivation_committing_after_the_contributors_are_read(harness, team
     gate.open()
     assert code(activation.outcome()[1]) == BLOCKED  # one snapshot: it saw it retired
     assert status(team) == "pending"
+
+
+# --- the review snapshot is one snapshot ------------------------------------------------
+
+
+def snapshot(team):
+    return review_pending_access(team["c1"].pk, team["pending"].pk)
+
+
+def consistent(review):
+    """Version and history are the same moment: the entries are exactly 1..version."""
+    return [e.sequence for e in review.entries] == list(range(1, review.version + 1))
+
+
+def test_a_review_neither_waits_for_nor_sees_an_uncommitted_change(harness, team):
+    writer, gate = harness.start_paused(
+        "writer", lambda: set_permission_override(
+            manager(team), team["pending"].pk, OverrideSpec(DELETE, "grant")
+        ), services, "_log", when="after",
+    )
+    # The writer has INSERTed its audit row (sequence 1) and holds the company lock.
+    assert sql(
+        "SELECT count(*) FROM access_accesschangelog WHERE target_id = %s", [team["pending"].pk]
+    )[0][0] == 0  # not visible to anyone else yet
+    during = harness.start("reader", lambda: snapshot(team)).result()  # not blocked
+    assert (during.version, during.entries) == (0, ())
+    gate.open()
+    writer.result()
+    after = snapshot(team)
+    assert after.version == 1 and consistent(after)
+
+
+def test_every_review_taken_while_writers_commit_is_one_consistent_snapshot(harness, team):
+    pk = team["pending"].pk
+    codes = ["leads.edit", "leads.view", "leads.create", "support.use", "ai.bot", "ai.notes"]
+    calls = [
+        (lambda c=c, who=who: set_permission_override(
+            Actor.api(team[who]), pk, OverrideSpec(c, "deny")))
+        for c, who in zip(codes, ["admin", "admin2"] * 3)
+    ]
+    start = baseline()
+    holder, gate = harness.start_paused("first", calls[0], services, "_log", when="before")
+    waiters = [harness.start(f"w{i}", call) for i, call in enumerate(calls[1:])]
+    wait_all_blocked(harness, waiters)  # six writers are queued behind one lock
+
+    stop, taken = threading.Event(), []
+
+    def read_until_stopped():
+        while not stop.is_set():
+            taken.append(snapshot(team))
+        taken.append(snapshot(team))  # one after the last commit
+
+    reader = harness.start("reader", read_until_stopped)
+    deadline = time.monotonic() + 30
+    while not taken:  # the reader is running before any writer is released
+        assert time.monotonic() < deadline and not reader.done.is_set()
+        time.sleep(0.005)
+    gate.open()
+    results = [holder.result()] + [w.result() for w in waiters]
+    stop.set()
+    reader.result()
+
+    versions = [r.version for r in taken]
+    assert all(consistent(r) for r in taken), "a review mixed two moments"
+    assert versions == sorted(versions)  # time never goes backwards
+    assert versions[0] == 0 and versions[-1] == len(calls)
+    check_invariants(start, results)
+    evidence(f"review snapshots: {len(taken)} taken, versions seen {sorted(set(versions))}")
+    # The last version approves; an earlier one from the same run is stale.
+    earlier = versions[0]
+    assert earlier != taken[-1].version
+    with pytest.raises(AccessValidationError) as stale:
+        approver(team, "admin2", reviewed=earlier)()
+    assert stale.value.code == STALE
+    assert approver(team, reviewed=taken[-1].version)().changed
