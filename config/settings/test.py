@@ -31,3 +31,6 @@ DATABASES = {**DATABASES, "default": _default_db}
 
 # Mail goes to django.core.mail.outbox, never over the network.
 MAILERS = {"default": {"BACKEND": "django.core.mail.backends.locmem.EmailBackend"}}
+
+# Isolated tests never share a cache, whatever REDIS_URL says in the environment.
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}

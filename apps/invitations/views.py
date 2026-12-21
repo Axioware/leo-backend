@@ -2,9 +2,10 @@
 Invitations API.
 
 Company side, under /api/v1/companies/{company_id}/invitations/ (``team.invites``):
-list the pending invites, send, resend (a fresh link), cancel. Public side, under
-/api/v1/invitations/: preview and accept by token. The public endpoints are
-throttled and never reveal more than the token holder is entitled to know.
+list the pending invites, send, resend (fresh links), cancel. Public side, under
+/api/v1/invitations/: preview, accept and send-link by token. The public endpoints
+are throttled and never reveal more than the token holder is entitled to know. The
+emailed link's token is never in any response: only the copy link is (create/resend).
 """
 
 from drf_spectacular.utils import extend_schema
@@ -17,6 +18,7 @@ from rest_framework.views import APIView
 from apps.access.actors import Actor
 from apps.access.drf_views import CompanyGenericViewSet
 from apps.access.exceptions import AccessDenied, AccessValidationError
+from apps.authn.authentication import OptionalSessionJWTAuthentication
 
 from . import services
 from .models import Invitation
@@ -26,6 +28,7 @@ from .serializers import (
     CreatedInvitationSerializer,
     InvitationCreateSerializer,
     InvitationSerializer,
+    LinkSentSerializer,
     PreviewSerializer,
     TokenSerializer,
 )
@@ -118,6 +121,12 @@ class InvitationViewSet(ErrorMapping, CompanyGenericViewSet):
 
 
 class PublicInvitationView(ErrorMapping, APIView):
+    """
+    The token in the body is the credential. Preview and send-link never look at an
+    Authorization header (a stale one in the browser must not turn them into a 401).
+    """
+
+    authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "invitation_token"
@@ -133,6 +142,15 @@ class InvitationPreviewView(PublicInvitationView):
 
 
 class InvitationAcceptView(PublicInvitationView):
+    """
+    Optional sign-in: a valid access token makes the caller that user (an existing account
+    accepting); a missing or invalid one makes the caller anonymous, never someone else. The
+    service then applies every rule: email match, link kind (only the emailed link creates an
+    account), expiry, single use and the inviter's authority.
+    """
+
+    authentication_classes = [OptionalSessionJWTAuthentication]
+
     @extend_schema(request=AcceptSerializer, responses=AcceptedSerializer)
     def post(self, request):
         serializer = AcceptSerializer(data=request.data)
@@ -150,3 +168,22 @@ class InvitationAcceptView(PublicInvitationView):
             }).data,
             status=status.HTTP_201_CREATED, headers=NO_STORE,
         )
+
+
+LINK_SENT = {"detail": "If this invitation is still open, a link was sent to the invited email address."}
+
+
+class InvitationSendLinkView(PublicInvitationView):
+    """
+    Email a fresh invitation link to the invited address. 202 with the same body
+    for every well-formed request, whether or not anything was sent.
+    """
+
+    throttle_scope = "invitation_send_link"
+
+    @extend_schema(request=TokenSerializer, responses={202: LinkSentSerializer})
+    def post(self, request):
+        serializer = TokenSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        services.send_invitation_link(serializer.validated_data["token"])
+        return Response(LINK_SENT, status=status.HTTP_202_ACCEPTED, headers=NO_STORE)

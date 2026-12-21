@@ -51,7 +51,17 @@ class Invitation(UUIDModel, TimeStampedModel):
     job_roles = models.ManyToManyField(
         JobRole, through="invitations.InvitationJobRole", related_name="+", blank=True
     )
+    # The copy link (shown to the inviter). It can sign an existing account in to
+    # the invitation, but it can never create an account: whoever holds it has not
+    # proved they own ``email``.
     token_digest = models.CharField(max_length=64, unique=True, editable=False)
+    # The emailed link (only ever sent to ``email``; never returned by the API).
+    # Holding it proves the mailbox, so it alone may create the invitee's account.
+    # NULL on invitations made before it existed: they have no emailed link until
+    # one is sent (resend or send-link), and their copy link cannot create accounts.
+    email_token_digest = models.CharField(
+        max_length=64, unique=True, null=True, blank=True, editable=False
+    )
     state = models.CharField(max_length=20, choices=State.choices, default=State.PENDING)
     expires_at = models.DateTimeField()
     email_sent_at = models.DateTimeField(null=True, blank=True)

@@ -198,6 +198,23 @@ class CompanyScopedQuerysetMixin:
             serializer.save()
 
 
+# --- response headers --------------------------------------------------------
+
+
+class NoStoreMixin:
+    """
+    Marks EVERY response of the view never-to-be-cached, errors included (400, 401, 403, 404,
+    405, 429): ``finalize_response`` runs for normal and exception responses alike. For
+    endpoints that return personal or permission data.
+    """
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        response["Pragma"] = "no-cache"
+        return response
+
+
 # --- serializers -------------------------------------------------------------
 
 

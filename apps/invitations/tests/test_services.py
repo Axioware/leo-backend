@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from datetime import timedelta
 
 import pytest
@@ -21,7 +22,7 @@ from apps.accounts.models import CompanyMembership, JobRole, MembershipJobRole, 
 from apps.invitations import services
 from apps.invitations.models import Invitation
 
-from .helpers import api, invite, refused
+from .helpers import api, emailed, invite, refused
 
 pytestmark = pytest.mark.django_db
 
@@ -284,14 +285,24 @@ def test_an_account_in_another_company_may_be_invited(ivt):
 # --- email ------------------------------------------------------------------------------------
 
 
+def mailed_token(message):
+    return re.search(r"token=([A-Za-z0-9_-]+)", message.body).group(1)
+
+
 def test_the_link_is_emailed_automatically(ivt, sent):
     with sent():
         result = invite(ivt, "admin", "invitee@example.com")
     (message,) = mail.outbox
     assert message.to == ["invitee@example.com"]
     assert ivt["c1"].name in message.subject
-    assert result.link in message.body and "48 hours" in message.body
-    assert Invitation.objects.get(pk=result.invitation.pk).email_sent_at is not None
+    assert "48 hours" in message.body
+    # the email carries its own link, not the copy link the inviter was given
+    assert result.link not in message.body and result.token not in message.body
+    stored = Invitation.objects.get(pk=result.invitation.pk)
+    assert stored.email_sent_at is not None
+    token = mailed_token(message)
+    assert stored.email_token_digest == hashlib.sha256(token.encode()).hexdigest()
+    assert services.preview_invitation(token).next_step == "create_account"
 
 
 def test_no_email_goes_out_when_the_creation_fails(ivt, sent):
@@ -311,6 +322,7 @@ def test_a_mail_failure_does_not_lose_the_invitation_or_leak_the_token(ivt, sent
     assert stored.state == "pending" and stored.email_sent_at is None  # the inviter can copy the link
     assert result.token not in caplog.text and "x@example.com" not in caplog.text
     assert stored.token_digest not in caplog.text
+    assert stored.email_token_digest not in caplog.text
 
 
 # --- resend and revoke -------------------------------------------------------------------------
@@ -326,7 +338,11 @@ def test_resend_gives_a_new_link_and_kills_the_old_one(ivt, sent):
     assert abs(new.invitation.expires_at - (timezone.now() + timedelta(hours=48))) < timedelta(seconds=30)
     assert refused(lambda: services.preview_invitation(old.token)) == "invitation_not_found"
     assert services.preview_invitation(new.token).email == "r@example.com"
-    assert len(mail.outbox) == 2 and new.link in mail.outbox[1].body
+    assert len(mail.outbox) == 2
+    old_mailed, new_mailed = mailed_token(mail.outbox[0]), mailed_token(mail.outbox[1])
+    assert new_mailed != old_mailed and new.token not in mail.outbox[1].body
+    assert refused(lambda: services.preview_invitation(old_mailed)) == "invitation_not_found"
+    assert services.preview_invitation(new_mailed).next_step == "create_account"
 
 
 @pytest.mark.parametrize("how", ["expired", "revoked"])
@@ -412,17 +428,19 @@ def test_an_authorized_resender_becomes_the_responsible_inviter(ivt, sent):
 def test_an_invitation_is_recovered_when_its_inviter_lost_authority(ivt):
     result = invite(ivt, "mgr", "rec@example.com", permissions=[spec("leads.delete")])
     set_membership_status(SYSTEM, ivt["mgr"], "removed")
+    old_mailed = emailed(result)
     assert refused(
-        lambda: services.accept_invitation(result.token, password="Sufficiently-long-9"),
+        lambda: services.accept_invitation(old_mailed, password="Sufficiently-long-9"),
         AccessValidationError,
     ) == "inviter_not_authorized"
     new = services.resend_invitation(api(ivt, "admin"), ivt["c1"].pk, result.invitation.pk)
     assert Invitation.objects.get(pk=result.invitation.pk).invited_by_id == ivt["admin"].pk
-    assert refused(
-        lambda: services.accept_invitation(result.token, password="Sufficiently-long-9"),
-        AccessValidationError,
-    ) == "invitation_not_found"  # the old link is dead
-    membership = services.accept_invitation(new.token, password="Sufficiently-long-9")
+    for dead in (result.token, old_mailed):  # both old links are dead
+        assert refused(
+            lambda: services.accept_invitation(dead, password="Sufficiently-long-9"),
+            AccessValidationError,
+        ) == "invitation_not_found"
+    membership = services.accept_invitation(emailed(new), password="Sufficiently-long-9")
     assert membership.status == "active"
     assert resolver.has_perm(membership, "leads.delete")
 
@@ -432,7 +450,7 @@ def test_the_new_responsible_inviter_is_checked_at_acceptance(ivt):
     new = services.resend_invitation(api(ivt, "mgr"), ivt["c1"].pk, result.invitation.pk)
     set_membership_status(SYSTEM, ivt["mgr"], "removed")  # the resender, not the original, counts
     assert refused(
-        lambda: services.accept_invitation(new.token, password="Sufficiently-long-9"),
+        lambda: services.accept_invitation(emailed(new), password="Sufficiently-long-9"),
         AccessValidationError,
     ) == "inviter_not_authorized"
 

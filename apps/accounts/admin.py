@@ -14,7 +14,7 @@ class UserAdmin(DjangoUserAdmin):
     ordering = ("email",)
     list_display = ("email", "first_name", "last_name", "is_active", "is_staff")
     search_fields = ("email", "first_name", "last_name")
-    readonly_fields = ("id", "created_at", "last_login")
+    readonly_fields = ("id", "created_at", "last_login", "email_verified_at", "credentials_version")
 
     fieldsets = (
         (None, {"fields": ("id", "email", "password")}),
@@ -31,7 +31,7 @@ class UserAdmin(DjangoUserAdmin):
                 )
             },
         ),
-        ("Important dates", {"fields": ("last_login", "created_at")}),
+        ("Important dates", {"fields": ("last_login", "created_at", "email_verified_at", "credentials_version")}),
     )
     add_fieldsets = (
         (
@@ -50,7 +50,9 @@ class CompanyAdmin(admin.ModelAdmin):
     list_filter = ("status",)
     search_fields = ("name", "slug")
     prepopulated_fields = {"slug": ("name",)}
-    readonly_fields = ("id", "created_at", "updated_at")
+    # created_by (Stage 10, step 6) is shown but never editable: clearing it would reset an
+    # account's self-service workspace limit.
+    readonly_fields = ("id", "created_by", "created_at", "updated_at")
     ordering = ("name",)
 
     def has_delete_permission(self, request, obj=None):

@@ -106,5 +106,28 @@ def get_effective(membership):
     return EffectivePermissions(level, active, MappingProxyType(values))
 
 
+def get_effective_many(memberships):
+    """
+    ``{membership pk: EffectivePermissions}`` for many memberships, exactly as ``get_effective``
+    would give each one (same ``resolve_values``), with the overrides of all of them read in ONE
+    query instead of one per membership. Admins and non-active memberships need no rows, as above.
+    Each membership instance must be loaded for this request/operation, as for ``get_effective``.
+    """
+    memberships = list(memberships)
+    wanted = [m.pk for m in memberships if m.status == _ACTIVE and m.access_level != registry.ADMIN]
+    rows = {pk: [] for pk in wanted}
+    if wanted:
+        for membership_id, *row in MembershipPermission.objects.filter(membership_id__in=wanted).values_list(
+            "membership_id", "permission__code", "permission__is_active", "effect", "value"
+        ):
+            rows[membership_id].append(tuple(row))
+    result = {}
+    for m in memberships:
+        active = m.status == _ACTIVE
+        values = resolve_values(m.access_level, active, rows.get(m.pk, ()))
+        result[m.pk] = EffectivePermissions(m.access_level, active, MappingProxyType(values))
+    return result
+
+
 def has_perm(membership, code, minimum=None):
     return get_effective(membership).allows(code, minimum)

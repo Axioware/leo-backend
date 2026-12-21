@@ -32,7 +32,8 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     loader = MigrationLoader(connection)
     on_disk = {f"{a}.{n}" for a, n in loader.graph.nodes}
     assert set(applied_order()) == on_disk
-    assert len(on_disk) == 27
+    # 27 of ours + accounts.0004-0006 + authn.0001-0002 + invitations.0002 + 12 of the JWT blacklist
+    assert len(on_disk) == 45
     assert pending_forward() == []
 
 
@@ -43,6 +44,8 @@ def test_application_order_respects_the_dependencies():
     assert at("accounts.0001_initial") < at("accounts.0002_company_companymembership")
     assert at("accounts.0002_company_companymembership") < at(f"accounts.{ACCOUNTS_3}")
     assert at(f"accounts.{ACCOUNTS_3}") < at("access.0001_initial")
+    assert at("accounts.0005_user_credentials_version") < at("accounts.0006_company_created_by")  # step 6
+    assert at("invitations.0001_initial") < at("invitations.0002_invitation_email_token_digest")  # step 8
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():
@@ -53,9 +56,9 @@ def test_access_0001_declares_exactly_its_two_dependencies():
     )
 
 
-def test_the_tables_are_the_14_of_the_base_project_plus_3_access_3_teams_and_2_invitations():
+def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations_authn_and_blacklist():
     names = table_names()
-    assert len(names) == 22
+    assert len(names) == 26  # 14 + 3 access + 3 teams + 2 invitations + 2 authn + 2 blacklist
     assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
 
 

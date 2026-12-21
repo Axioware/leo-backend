@@ -30,6 +30,10 @@ pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 
 ACCOUNTS_2 = "0002_company_companymembership"
 ACCOUNTS_3 = "0003_companymembership_access_level_jobrole_and_more"
+ACCOUNTS_4 = "0004_user_email_verified_at"
+ACCOUNTS_5 = "0005_user_credentials_version"
+ACCOUNTS_6 = "0006_company_created_by"
+INVITATIONS_2 = "0002_invitation_email_token_digest"
 ACCESS_2 = "0002_changelog_sequence_and_approval"
 ACCESS_3 = "0003_approval_rollback_guard"
 ACCESS_4 = "0004_changelog_created_kind"
@@ -41,6 +45,12 @@ TEAM_TABLES = {"teams_team", "teams_teammembership", "teams_teamchangelog"}
 INVITATION_TABLES = {"invitations_invitation", "invitations_invitationjobrole"}
 TEAM_FUNCTION = "teams_teamchangelog_append_only"
 MEMBERSHIP = "accounts_companymembership"
+USER = "accounts_user"
+NO_VERIFIED = {USER: ["email_verified_at", "credentials_version"]}  # accounts.0004/0005 add them; reversing drops them
+COMPANY = "accounts_company"
+NO_CREATOR = {COMPANY: ["created_by_id"]}  # accounts.0006 adds it; reversing drops it
+INVITATION = "invitations_invitation"
+NO_EMAIL_TOKEN = {INVITATION: ["email_token_digest"]}  # invitations.0002 adds it; reversing drops it
 SHAPE = ("columns", "constraints", "indexes", "triggers")
 
 
@@ -113,27 +123,29 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert not connection.in_atomic_block
     baseline = fingerprint()
     gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES
-    unrelated = [t for t in table_names() if t not in gone and t != MEMBERSHIP]
-    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name = '{ACCOUNTS_3}'))"}
+    unrelated = [t for t in table_names() if t not in gone and t not in (MEMBERSHIP, USER, COMPANY)]
+    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}')))"}
     records = data_snapshot(unrelated, where=where)
+    companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
     memberships = data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]})
+    users = data_snapshot([USER], without_columns=NO_VERIFIED)
     levels = dict(rows(f"SELECT access_level, count(*) FROM {MEMBERSHIP} GROUP BY 1"))
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), ("invitations.0001_initial", True),
-        (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        ("teams.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),
+        (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
         (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
         output = guarded_migrate("accounts", "0002")
         assert f"Unapplying accounts.{ACCOUNTS_3}" in output
         assert "Unapplying access.0001_initial" in output
-        assert table_names() == sorted([*unrelated, MEMBERSHIP])
+        assert table_names() == sorted([*unrelated, MEMBERSHIP, USER, COMPANY])
         reduced = fingerprint()
         assert reduced["functions"] == [] and reduced["triggers"] == []
         # Unrelated tables keep their exact shape.
-        keep = gone | {MEMBERSHIP}
+        keep = gone | {MEMBERSHIP, USER, COMPANY}
         assert shape(fingerprint(exclude_tables=keep)) == {
             k: [i for i in baseline[k] if i[0] not in keep] for k in SHAPE
         }
@@ -148,6 +160,12 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
             "accounts_membership_company_id_unique",
             "accounts_companymembership_access_level_not_null",  # PG 18 names NOT NULLs
         }
+        user_columns = {c[1] for c in reduced["columns"] if c[0] == USER}
+        assert user_columns == {c[1] for c in baseline["columns"] if c[0] == USER} - {"email_verified_at", "credentials_version"}
+        assert data_snapshot([USER], without_columns=NO_VERIFIED) == users
+        company_columns = {c[1] for c in reduced["columns"] if c[0] == COMPANY}
+        assert company_columns == {c[1] for c in baseline["columns"] if c[0] == COMPANY} - {"created_by_id"}
+        assert data_snapshot([COMPANY], without_columns=NO_CREATOR) == companies
         assert data_snapshot(unrelated, where=where) == records
         assert data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]}) == memberships
         assert applied("accounts") == ["0001_initial", ACCOUNTS_2] and applied("access") == []
@@ -159,9 +177,104 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert pending_forward() == []
     assert data_snapshot(unrelated, where=where) == records
     assert data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]}) == memberships
+    assert data_snapshot([USER], without_columns=NO_VERIFIED) == users
+    assert data_snapshot([COMPANY], without_columns=NO_CREATOR) == companies
     # Documented data loss: the levels return as the migration default.
     assert dict(rows(f"SELECT access_level, count(*) FROM {MEMBERSHIP} GROUP BY 1")) == {"user": 4}
     assert [count(t) for t in sorted(gone)] == [0] * len(gone)
+
+
+
+def test_rollback_and_reapply_accounts_0006_keeps_every_company(seeded):
+    """Stage 10, step 6: reversing accounts.0006 drops only created_by (and its index and foreign
+    key); every company row stays. Reapplying brings the column back empty: attribution, and with
+    it every account's self-service creation count, is lost (documented)."""
+    from apps.accounts.models import Company, User
+
+    assert not connection.in_atomic_block
+    creator = User.objects.get(pk=seeded["user"].user_id)
+    created = Company.objects.create(name="Self service", slug="self-service", created_by=creator)
+    assert Company.objects.filter(created_by__isnull=True).exists()  # older companies stay NULL
+    baseline = fingerprint()
+    unrelated = [t for t in table_names() if t != COMPANY]
+    where = {"django_migrations": f"NOT (t.app = 'accounts' AND t.name = '{ACCOUNTS_6}')"}
+    records = data_snapshot(unrelated, where=where)
+    companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
+
+    assert planned(("accounts", ACCOUNTS_5)) == [(f"accounts.{ACCOUNTS_6}", True)]
+    try:
+        output = guarded_migrate("accounts", ACCOUNTS_5.split("_")[0])
+        assert f"Unapplying accounts.{ACCOUNTS_6}" in output
+        reduced = fingerprint()
+        assert {c[1] for c in reduced["columns"] if c[0] == COMPANY} == (
+            {c[1] for c in baseline["columns"] if c[0] == COMPANY} - {"created_by_id"})
+        assert not [i for i in reduced["indexes"] if i[0] == COMPANY and "created_by" in str(i)]
+        assert not [c for c in reduced["constraints"] if c[0] == COMPANY and "created_by" in str(c)]
+        assert shape(fingerprint(exclude_tables={COMPANY})) == {
+            k: [i for i in baseline[k] if i[0] != COMPANY] for k in SHAPE
+        }
+        assert data_snapshot([COMPANY], without_columns=NO_CREATOR) == companies
+        assert data_snapshot(unrelated, where=where) == records
+        assert ACCOUNTS_6 not in applied("accounts")
+    finally:
+        output = guarded_migrate()
+
+    assert f"Applying accounts.{ACCOUNTS_6}" in output
+    assert fingerprint() == baseline
+    assert pending_forward() == []
+    assert data_snapshot([COMPANY], without_columns=NO_CREATOR) == companies
+    assert data_snapshot(unrelated, where=where) == records
+    assert rows(f"SELECT count(*) FROM {COMPANY} WHERE created_by_id IS NOT NULL") == [(0,)]
+    assert Company.objects.filter(pk=created.pk).exists()
+
+
+def test_rollback_and_reapply_invitations_0002_keeps_every_invitation(seeded):
+    """Stage 10, step 8: reversing invitations.0002 drops only email_token_digest (and its unique
+    constraint and index); every invitation row, its copy link and state stay. Reapplying brings
+    the column back empty, so the invitations behave as legacy (copy-link only) until a resend or
+    send-link emails a new link (documented)."""
+    from apps.access.actors import Actor
+    from apps.invitations import services as invitation_services
+    from apps.invitations.models import Invitation
+
+    assert not connection.in_atomic_block
+    mailed = invitation_services.create_invitation(Actor.api(seeded["admin"]), seeded["c1"].pk, "mailed@example.com")
+    old = invitation_services.create_invitation(Actor.api(seeded["admin"]), seeded["c1"].pk, "legacy@example.com")
+    Invitation.objects.filter(pk=old.invitation.pk).update(email_token_digest=None)
+    assert Invitation.objects.filter(email_token_digest__isnull=False).count() == 1
+    baseline = fingerprint()
+    unrelated = [t for t in table_names() if t != INVITATION]
+    where = {"django_migrations": f"NOT (t.app = 'invitations' AND t.name = '{INVITATIONS_2}')"}
+    records = data_snapshot(unrelated, where=where)
+    invitations = data_snapshot([INVITATION], without_columns=NO_EMAIL_TOKEN)
+    assert invitations[INVITATION][0] == 2
+
+    assert planned(("invitations", "0001_initial")) == [(f"invitations.{INVITATIONS_2}", True)]
+    try:
+        output = guarded_migrate("invitations", "0001")
+        assert f"Unapplying invitations.{INVITATIONS_2}" in output
+        reduced = fingerprint()
+        assert {c[1] for c in reduced["columns"] if c[0] == INVITATION} == (
+            {c[1] for c in baseline["columns"] if c[0] == INVITATION} - {"email_token_digest"})
+        assert not [i for i in reduced["indexes"] if i[0] == INVITATION and "email_token" in str(i)]
+        assert not [c for c in reduced["constraints"] if c[0] == INVITATION and "email_token" in str(c)]
+        assert shape(fingerprint(exclude_tables={INVITATION})) == {
+            k: [i for i in baseline[k] if i[0] != INVITATION] for k in SHAPE
+        }
+        assert data_snapshot([INVITATION], without_columns=NO_EMAIL_TOKEN) == invitations
+        assert data_snapshot(unrelated, where=where) == records
+        assert INVITATIONS_2 not in applied("invitations")
+    finally:
+        output = guarded_migrate()
+
+    assert f"Applying invitations.{INVITATIONS_2}" in output
+    assert fingerprint() == baseline
+    assert pending_forward() == []
+    assert data_snapshot([INVITATION], without_columns=NO_EMAIL_TOKEN) == invitations
+    assert data_snapshot(unrelated, where=where) == records
+    assert rows(f"SELECT count(*) FROM {INVITATION} WHERE email_token_digest IS NOT NULL") == [(0,)]
+    # The copy link survived and the invitation now behaves as legacy.
+    assert invitation_services.preview_invitation(mailed.token).next_step == "confirm_email"
 
 
 LOG = "access_accesschangelog"
