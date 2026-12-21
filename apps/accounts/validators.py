@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
@@ -30,3 +31,40 @@ def validate_iana_timezone(value):
             "Enter a valid IANA time zone name, for example 'America/Los_Angeles'.",
             code="invalid_timezone",
         )
+
+
+# Lenient phone rule (Stage 10, step 5). LEO's rules are not documented: this is our choice.
+# Only ASCII digits, spaces and + ( ) - . characters, with 7 to 15 digits. The value is kept
+# exactly as entered (no E.164 rewriting, no country assumed). Empty means "no phone".
+_PHONE_RE = re.compile(r"[0-9 +().\-]+")
+PHONE_MIN_DIGITS = 7
+PHONE_MAX_DIGITS = 15
+
+
+def validate_phone(value):
+    if value == "":
+        return
+    digits = sum(ch in "0123456789" for ch in value) if isinstance(value, str) else 0
+    if (
+        not isinstance(value, str)
+        or not _PHONE_RE.fullmatch(value)
+        or not PHONE_MIN_DIGITS <= digits <= PHONE_MAX_DIGITS
+    ):
+        raise ValidationError(
+            f"Enter a phone number with {PHONE_MIN_DIGITS} to {PHONE_MAX_DIGITS} digits, using only "
+            "digits, spaces and + ( ) - . characters.",
+            code="invalid_phone",
+        )
+
+
+# Characters refused in names people see (Stage 10: profile names in step 5, workspace names in
+# step 6): controls (tab, newline, NUL...), lone surrogates (PostgreSQL cannot store them), line
+# and paragraph separators, and the bidirectional embedding/override/isolate controls that can
+# make a name display as something else.
+BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+REFUSED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
+
+
+def has_forbidden_characters(value):
+    """True if ``value`` contains a character refused in a displayed name."""
+    return any(ch in BIDI_CONTROLS or unicodedata.category(ch) in REFUSED_CATEGORIES for ch in value)

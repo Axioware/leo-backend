@@ -22,6 +22,7 @@ def client_for(user):
 
 def jwt_client(user, *, expired=False, **extra):
     token = AccessToken.for_user(user)
+    token["cv"] = user.credentials_version  # as real login tokens carry
     if expired:
         token.set_exp(lifetime=-timedelta(seconds=30))
     client = APIClient()

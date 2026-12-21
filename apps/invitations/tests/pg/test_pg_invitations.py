@@ -23,6 +23,7 @@ from apps.accounts.models import CompanyMembership, JobRole, User
 from apps.common import retry
 from apps.invitations import services
 from apps.invitations.models import Invitation, InvitationJobRole
+from apps.invitations.tests.helpers import emailed
 
 pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 
@@ -35,6 +36,7 @@ def invite(ivt, who="admin", email="newbie@example.com", **kwargs):
 
 
 def accept(token, **kwargs):
+    """A brand-new account accepts: pass the EMAILED link (Step 8: the copy link cannot create one)."""
     kwargs.setdefault("password", PASSWORD)
     return lambda: services.accept_invitation(token, **kwargs)
 
@@ -73,8 +75,9 @@ def people(email="newbie@example.com"):
 
 def test_two_acceptances_of_one_link_only_one_wins(harness, ivt):
     result = invite(ivt, "mgr", permissions=[{"code": "leads.delete", "effect": "grant"}])
+    mailed = emailed(result)
     (won, _), (lost, error) = race(
-        harness, accept(result.token), accept(result.token, first_name="Second"),
+        harness, accept(mailed), accept(mailed, first_name="Second"),
         services, "set_membership_status", "before",
     )
     assert code(error) == "invitation_used" and lost is None
@@ -92,7 +95,7 @@ def test_an_acceptance_waits_for_a_revoke_and_then_refuses(harness, ivt):
         Actor.api(ivt["admin"]), ivt["c1"].pk, result.invitation.pk
     )
     (revoked, _), (_, error) = race(
-        harness, revoke, accept(result.token), services, "_locked_invitation", "after"
+        harness, revoke, accept(emailed(result)), services, "_locked_invitation", "after"
     )
     assert revoked.state == "revoked" and code(error) == "invitation_revoked"
     assert people() == (0, 0)
@@ -104,7 +107,7 @@ def test_a_revoke_after_an_acceptance_finds_it_used(harness, ivt):
         Actor.api(ivt["admin"]), ivt["c1"].pk, result.invitation.pk
     )
     (membership, _), (_, error) = race(
-        harness, accept(result.token), revoke, services, "set_membership_status", "before"
+        harness, accept(emailed(result)), revoke, services, "set_membership_status", "before"
     )
     assert code(error) == "invitation_not_pending"
     assert Invitation.objects.get(pk=result.invitation.pk).state == "accepted"
@@ -118,11 +121,11 @@ def test_an_acceptance_that_overlaps_a_resend_uses_the_dead_link_in_vain(harness
         Actor.api(ivt["admin"]), ivt["c1"].pk, result.invitation.pk
     )
     (fresh, _), (_, error) = race(
-        harness, resend, accept(result.token), services, "_locked_invitation", "after"
+        harness, resend, accept(emailed(result)), services, "_locked_invitation", "after"
     )
     assert code(error) == "invitation_not_found"
     assert people() == (0, 0)
-    assert accept(fresh.token)().status == "active"  # the new link works
+    assert accept(emailed(fresh))().status == "active"  # the new links work
 
 
 def test_an_acceptance_first_then_a_resend_finds_it_used(harness, ivt):
@@ -131,7 +134,7 @@ def test_an_acceptance_first_then_a_resend_finds_it_used(harness, ivt):
         Actor.api(ivt["admin"]), ivt["c1"].pk, result.invitation.pk
     )
     (membership, _), (_, error) = race(
-        harness, accept(result.token), resend, services, "set_membership_status", "before"
+        harness, accept(emailed(result)), resend, services, "set_membership_status", "before"
     )
     assert code(error) == "invitation_not_pending" and membership.status == "active"
 
@@ -143,7 +146,7 @@ def test_a_demotion_committing_first_stops_the_acceptance(harness, ivt):
     result = invite(ivt, "mgr", permissions=[{"code": "leads.delete", "effect": "grant"}])
     demote = lambda: change_access_level(SYSTEM, ivt["mgr"], "read_only")
     (changed, _), (_, error) = race(
-        harness, demote, accept(result.token), access_services, "_log", "before"
+        harness, demote, accept(emailed(result)), access_services, "_log", "before"
     )
     assert changed is not None and code(error) == "inviter_not_authorized"
     assert people() == (0, 0)
@@ -154,7 +157,7 @@ def test_an_acceptance_committing_first_is_not_undone_by_a_later_demotion(harnes
     result = invite(ivt, "mgr", permissions=[{"code": "leads.delete", "effect": "grant"}])
     demote = lambda: change_access_level(SYSTEM, ivt["mgr"], "read_only")
     (membership, _), (changed, error) = race(
-        harness, accept(result.token), demote, services, "set_membership_status", "before"
+        harness, accept(emailed(result)), demote, services, "set_membership_status", "before"
     )
     assert error is None and changed is not None
     assert CompanyMembership.objects.get(pk=membership.pk).status == "active"
@@ -185,7 +188,7 @@ def test_an_invitation_and_a_membership_for_the_same_address_do_not_both_happen(
     result = invite(ivt, email="who@example.com")
     again = lambda: invite(ivt, "mgr", "who@example.com")
     (membership, _), (_, error) = race(
-        harness, accept(result.token), again, services, "set_membership_status", "before"
+        harness, accept(emailed(result)), again, services, "set_membership_status", "before"
     )
     assert code(error) == "already_member" and membership.status == "active"
 
@@ -283,7 +286,7 @@ def test_acceptance_is_retried_after_a_real_deadlock_with_one_account(harness, i
     result = invite(ivt, "mgr", "again@example.com", permissions=[{"code": "leads.delete", "effect": "grant"}])
     tries = attempts_of(harness, services, "_lock_company")
     other, service, waiting = deadlocked(
-        harness, ivt, accept(result.token), held_row=held(ivt["mgr"])
+        harness, ivt, accept(emailed(result)), held_row=held(ivt["mgr"])
     )
     other.result()
     membership = service.result()

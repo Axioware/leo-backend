@@ -15,6 +15,8 @@ from apps.accounts.models import CompanyMembership, User
 from apps.invitations import services
 from apps.invitations.models import Invitation
 
+from .helpers import emailed
+
 pytestmark = pytest.mark.django_db
 
 PASSWORD = "Sufficiently-long-9x"
@@ -59,7 +61,8 @@ def test_the_whole_life_of_an_invitation(ivt, commit):
     link = made["invite_url"]
     assert link.startswith("http") and "token=" in link
     assert r["Cache-Control"] == "no-store"
-    assert len(mail.outbox) == 1 and link in mail.outbox[0].body
+    # the email carries the EMAILED link, never the copy link the inviter was shown
+    assert len(mail.outbox) == 1 and "token=" in mail.outbox[0].body and link not in mail.outbox[0].body
     sent = body(admin.get(url("invitation-detail", c1, invitation_id=made["id"])))
     assert sent["email_sent"] is True
 
@@ -93,6 +96,7 @@ def test_nothing_secret_is_ever_in_a_response(ivt):
     ]
     for response in responses:
         assert invitation.token_digest not in response.content.decode()
+        assert invitation.email_token_digest not in response.content.decode()
         assert "token_digest" not in response.content.decode() and "digest" not in response.content.decode()
     for response in responses[1:]:
         assert token not in response.content.decode()
@@ -251,14 +255,21 @@ def link_for(ivt, **kwargs):
     return body(r)["invite_url"].split("token=")[1]
 
 
+def mailed_for(ivt, **kwargs):
+    """The EMAILED-link token of a new invitation: the one a brand-new invitee accepts with."""
+    link_for(ivt, **kwargs)
+    return emailed(Invitation.objects.get(email=kwargs.get("email", "newbie@example.com")))
+
+
 def test_preview_then_accept_as_a_new_user(ivt):
-    token = link_for(ivt, email="fresh@example.com", job_role_ids=[str(ivt["sales"].pk)],
-                     access_level="read_only")
+    token = mailed_for(ivt, email="fresh@example.com", job_role_ids=[str(ivt["sales"].pk)],
+                       access_level="read_only")
     preview = public("invitation-preview", token=token)
     assert preview.status_code == 200
     assert body(preview) == {
         "company_name": "Alpha", "email": "fresh@example.com", "access_level": "read_only",
         "expires_at": body(preview)["expires_at"], "user_exists": False,
+        "next_step": "create_account",
     }
     assert preview["Cache-Control"] == "no-store"
     r = public("invitation-accept", token=token, password=PASSWORD, first_name="Fay")
@@ -302,7 +313,7 @@ def test_an_invalid_token_is_404(ivt, token):
 
 
 def test_a_used_revoked_or_expired_link_is_410(ivt):
-    token = link_for(ivt, email="used@example.com")
+    token = mailed_for(ivt, email="used@example.com")
     public("invitation-accept", token=token, password=PASSWORD)
     for name in ("invitation-preview", "invitation-accept"):
         r = public(name, token=token, password=PASSWORD)
@@ -326,7 +337,7 @@ def test_the_token_never_travels_in_a_url(ivt):
 
 
 def test_a_weak_password_is_a_400_and_changes_nothing(ivt):
-    token = link_for(ivt, email="weak@example.com")
+    token = mailed_for(ivt, email="weak@example.com")
     r = public("invitation-accept", token=token, password="password")
     assert (r.status_code, body(r)["code"]) == (400, "invalid_password")
     assert not User.objects.filter(email="weak@example.com").exists()
@@ -338,7 +349,7 @@ def test_the_inviter_losing_authority_is_a_409(ivt):
     from apps.access.actors import Actor
     from apps.access.services import set_membership_status
 
-    token = link_for(ivt, email="late@example.com")
+    token = mailed_for(ivt, email="late@example.com")
     set_membership_status(Actor.system(), ivt["admin"], "removed")
     r = public("invitation-accept", token=token, password=PASSWORD)
     assert (r.status_code, body(r)["code"]) == (409, "inviter_not_authorized")
@@ -352,7 +363,7 @@ def test_the_public_endpoints_are_throttled(ivt, monkeypatch):
 
 def test_acceptance_does_not_depend_on_the_inviters_session(ivt):
     """No hidden authentication: the same call works with no credentials at all."""
-    token = link_for(ivt, email="anon@example.com")
+    token = mailed_for(ivt, email="anon@example.com")
     assert public("invitation-accept", token=token, password=PASSWORD).status_code == 201
 
 

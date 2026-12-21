@@ -90,6 +90,14 @@ class PreviewSerializer(serializers.Serializer):
     access_level = serializers.CharField()
     expires_at = serializers.DateTimeField()
     user_exists = serializers.BooleanField()
+    next_step = serializers.ChoiceField(
+        choices=["sign_in", "create_account", "confirm_email"], read_only=True,
+        help_text=(
+            "sign_in: an account exists, sign in and accept. create_account: emailed link, "
+            "choose a password. confirm_email: copy link and no account, use send-link to "
+            "have the link emailed to the invited address."
+        ),
+    )
 
 
 class AcceptedSerializer(serializers.Serializer):
@@ -97,3 +105,7 @@ class AcceptedSerializer(serializers.Serializer):
     membership_id = serializers.UUIDField()
     status = serializers.CharField()
     access_level = serializers.CharField()
+
+
+class LinkSentSerializer(serializers.Serializer):
+    detail = serializers.CharField()

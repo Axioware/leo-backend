@@ -5,14 +5,27 @@ and accept invitations.
 LIFECYCLE
   create    an active member holding ``team.invites`` (Admins always do) invites an
             email address with an access level, job roles and permission settings.
-            One link, valid 48 hours, emailed automatically; the raw token is
-            returned ONCE (``InvitationResult.token``) so the inviter can copy the
-            link. Only its digest is stored.
-  resend    a new token and a new 48 hours; the old link stops working.
-  revoke    the link stops working.
-  accept    the invitee (signed in, or a brand-new user choosing a password) turns
-            it into an ACTIVE membership. Single use, transactional, serialised
-            per invitation.
+            Valid 48 hours. TWO links are issued (only their digests are stored):
+              - the COPY link, returned ONCE (``InvitationResult.token``) so the
+                inviter can copy it;
+              - the EMAILED link, sent automatically to the invited address and
+                never returned to anyone.
+  resend    new copy and emailed links and a new 48 hours; the old links stop working.
+  send-link public: anyone holding a live link of the invitation can have a fresh
+            emailed link sent TO THE INVITED ADDRESS (the old emailed link dies,
+            the copy link and the expiry are unchanged). Always answers the same.
+  revoke    both links stop working.
+  accept    turns it into an ACTIVE membership. Single use, transactional,
+            serialised per invitation.
+
+OWNERSHIP (Stage 10 Step 8, H1). Holding the copy link proves nothing about the
+mailbox: the inviter has it. So the copy link can never create an account; it only
+lets the owner of an EXISTING account (signed in, their email the invited one) join.
+Creating the invitee's account needs the emailed link, whose possession proves the
+mailbox; accepting through the emailed link also records the email as verified.
+Copy-link acceptance never verifies. Invitations made before the emailed link
+existed (``email_token_digest`` NULL) behave as copy-link-only until a resend or a
+send-link emails one.
 
 NO SECOND ACCESS SYSTEM. Nothing here decides who may hold what. Access level and
 permission settings are applied on acceptance by the inviter, through
@@ -36,9 +49,11 @@ cross_company, invalid_email, invalid_access_level, invalid_permissions,
 job_role_not_found, already_member, duplicate_invitation, invitation_not_found,
 invitation_not_pending, invitation_used, invitation_revoked, invitation_expired,
 email_mismatch, login_required, account_inactive, password_required,
-invalid_password, inviter_not_authorized, invitation_cannot_be_applied.
+invalid_password, invalid_first_name, invalid_last_name, email_confirmation_required,
+inviter_not_authorized, invitation_cannot_be_applied.
 """
 
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -47,10 +62,12 @@ from urllib.parse import urlencode
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.cache import cache
 from django.core.mail import send_mail
 from django.core.validators import validate_email
 from django.contrib.auth.password_validation import validate_password
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.access import actors, registry, resolver
@@ -65,7 +82,7 @@ from apps.access.services import (
 )
 from apps.accounts.managers import normalize_email
 from apps.accounts.models import Company, CompanyMembership, JobRole, User
-from apps.accounts.services import assign_job_role
+from apps.accounts.services import ProfileError, assign_job_role, clean_person_name
 from apps.common.retry import retry_on_deadlock
 
 from . import tokens
@@ -78,6 +95,15 @@ State = Invitation.State
 Level = CompanyMembership.AccessLevel
 ACTIVE = CompanyMembership.Status.ACTIVE
 SYSTEM = Actor.system()
+COPY, EMAILED = "copy", "emailed"  # which of an invitation's two links a token is
+
+
+class NextStep:
+    """What the invitee must do to accept (preview ``next_step``)."""
+
+    SIGN_IN = "sign_in"  # an account exists for the address: sign in, then accept
+    CREATE_ACCOUNT = "create_account"  # emailed link, no account: choose a password
+    CONFIRM_EMAIL = "confirm_email"  # copy link, no account: have the link emailed first
 
 
 @dataclass(frozen=True)
@@ -99,6 +125,7 @@ class Preview:
     access_level: str
     expires_at: object
     user_exists: bool
+    next_step: str
 
 
 def lifetime():
@@ -292,17 +319,18 @@ def create_invitation(actor, company_id, email, *, access_level=Level.USER, job_
             raise AccessValidationError("job_role_not_found", "Unknown or inactive job role.")
         _rehearse(inviter, company, access_level, specs)
 
-        token, token_digest = tokens.new_token()
+        token, token_digest = tokens.new_token()  # the copy link
+        email_token, email_token_digest = tokens.new_token()  # the emailed link
         invitation = Invitation.objects.create(
             company=company, email=email, invited_by=inviter, access_level=access_level,
             permissions=_stored(specs), token_digest=token_digest,
-            expires_at=timezone.now() + lifetime(),
+            email_token_digest=email_token_digest, expires_at=timezone.now() + lifetime(),
         )
         InvitationJobRole.objects.bulk_create(
             InvitationJobRole(company=company, invitation=invitation, job_role=role)
             for role in roles
         )
-        _email_after_commit(invitation, token)
+        _email_after_commit(invitation, email_token)
     return InvitationResult(invitation, token)
 
 
@@ -321,7 +349,8 @@ def _locked_invitation(actor, company_id, invitation_id):
 @retry_on_deadlock
 def resend_invitation(actor, company_id, invitation_id):
     """
-    A new link and a new 48 hours for a pending invitation; the old link dies.
+    New copy and emailed links and a new 48 hours for a pending invitation; both
+    old links die.
 
     The resender takes over the invitation: their own authority is rehearsed
     against the stored level and permissions (the access services judge it, as at
@@ -336,14 +365,15 @@ def resend_invitation(actor, company_id, invitation_id):
             raise AccessValidationError("invitation_not_pending", "The invitation is not pending.")
         _rehearse(resender, company, invitation.access_level, _specs(invitation.permissions))
         invitation.invited_by = resender
-        token, token_digest = tokens.new_token()
-        invitation.token_digest = token_digest
+        token, invitation.token_digest = tokens.new_token()
+        email_token, invitation.email_token_digest = tokens.new_token()
         invitation.expires_at = timezone.now() + lifetime()
         invitation.email_sent_at = None
-        invitation.save(
-            update_fields=["invited_by", "token_digest", "expires_at", "email_sent_at", "updated_at"]
-        )
-        _email_after_commit(invitation, token)
+        invitation.save(update_fields=[
+            "invited_by", "token_digest", "email_token_digest", "expires_at", "email_sent_at",
+            "updated_at",
+        ])
+        _email_after_commit(invitation, email_token)
     return InvitationResult(invitation, token)
 
 
@@ -375,16 +405,35 @@ def pending_invitations(company_id):
 # --- looking up and accepting ---------------------------------------------------------
 
 
+def _not_found():
+    return AccessValidationError("invitation_not_found", "This invitation link is not valid.")
+
+
+def _by_token(digest):
+    """Invitations whose copy OR emailed link has this digest (both columns are unique)."""
+    return Invitation.objects.filter(Q(token_digest=digest) | Q(email_token_digest=digest))
+
+
+def _kind(invitation_token_digest, digest):
+    return COPY if invitation_token_digest == digest else EMAILED
+
+
+def _current_digest(invitation, kind):
+    return invitation.token_digest if kind == COPY else invitation.email_token_digest
+
+
 def _find(token):
-    """The (id, company id) behind a raw token, or invitation_not_found. Reveals nothing else."""
+    """
+    (id, company id, kind) behind a raw token, or invitation_not_found. Reveals
+    nothing else. ``kind`` says which of the invitation's two links it is.
+    """
     if not tokens.well_formed(token):
-        raise AccessValidationError("invitation_not_found", "This invitation link is not valid.")
-    row = Invitation.objects.filter(token_digest=tokens.digest(token)).values_list(
-        "pk", "company_id"
-    ).first()
+        raise _not_found()
+    digest = tokens.digest(token)
+    row = _by_token(digest).values_list("pk", "company_id", "token_digest").first()
     if row is None:
-        raise AccessValidationError("invitation_not_found", "This invitation link is not valid.")
-    return row
+        raise _not_found()
+    return row[0], row[1], _kind(row[2], digest)
 
 
 def _usable(invitation):
@@ -397,24 +446,85 @@ def _usable(invitation):
 
 
 def preview_invitation(token):
-    """What the invitee sees before accepting. Read only."""
+    """
+    What the invitee sees before accepting, and what they must do next. Read only.
+
+    ``next_step``: ``sign_in`` when the address has an account; otherwise
+    ``create_account`` for the emailed link and ``confirm_email`` for the copy link
+    (which cannot create an account: have the link emailed with send-link).
+    """
     if not tokens.well_formed(token):
-        raise AccessValidationError("invitation_not_found", "This invitation link is not valid.")
+        raise _not_found()
+    digest = tokens.digest(token)
     # One statement, by the digest of the token supplied: what is shown is the
     # invitation THIS token opens, even if a resend commits concurrently.
-    invitation = (
-        Invitation.objects.select_related("company").filter(token_digest=tokens.digest(token)).first()
-    )
+    invitation = _by_token(digest).select_related("company").first()
     if invitation is None:
-        raise AccessValidationError("invitation_not_found", "This invitation link is not valid.")
+        raise _not_found()
     _usable(invitation)
+    user_exists = User.objects.filter(email=invitation.email).exists()
+    if user_exists:
+        next_step = NextStep.SIGN_IN
+    elif _kind(invitation.token_digest, digest) == EMAILED:
+        next_step = NextStep.CREATE_ACCOUNT
+    else:
+        next_step = NextStep.CONFIRM_EMAIL
     return Preview(
         company_name=invitation.company.name,
         email=invitation.email,
         access_level=invitation.access_level,
         expires_at=invitation.expires_at,
-        user_exists=User.objects.filter(email=invitation.email).exists(),
+        user_exists=user_exists,
+        next_step=next_step,
     )
+
+
+def send_invitation_link(token):
+    """
+    Email a fresh emailed link to the INVITED address (never anywhere else), for a
+    holder of either live link of a pending invitation: how the person who got the
+    copy link proves they own the mailbox. Returns None whatever happens, so the
+    caller can answer the same for every token: an unknown, dead, used, revoked or
+    expired token, a suspended company, or a spent per-invitation budget, simply
+    sends nothing. The previous emailed link dies; the copy link and the expiry
+    are unchanged.
+    """
+    if not tokens.well_formed(token):
+        return
+    digest = tokens.digest(token)
+    row = _by_token(digest).values_list("pk", "company_id", "token_digest").first()
+    if row is None or not _link_budget_left(row[0]):
+        return
+    _send_link(row[0], row[1], _kind(row[2], digest), digest)
+
+
+def _link_budget_left(invitation_id):
+    """At most INVITATION_LINK_EMAILS_PER_HOUR send-link emails per invitation, in the shared cache."""
+    key = "invitations:send-link:" + hashlib.sha256(str(invitation_id).encode()).hexdigest()
+    cache.add(key, 0, 3600)
+    try:
+        return cache.incr(key) <= settings.INVITATION_LINK_EMAILS_PER_HOUR
+    except ValueError:  # the key expired between add and incr
+        cache.set(key, 1, 3600)
+        return True
+
+
+@retry_on_deadlock
+def _send_link(invitation_id, company_id, kind, digest):
+    with transaction.atomic():
+        company = _lock_company(company_id)  # the company first, then the invitation
+        invitation = Invitation.objects.select_for_update().filter(pk=invitation_id).first()
+        # Re-checked under the lock: a resend or another send-link may have replaced it.
+        if invitation is None or _current_digest(invitation, kind) != digest:
+            return
+        if invitation.state != State.PENDING or invitation.expires_at <= timezone.now():
+            return
+        if company.status == Company.Status.SUSPENDED:
+            return
+        email_token, invitation.email_token_digest = tokens.new_token()
+        invitation.email_sent_at = None
+        invitation.save(update_fields=["email_token_digest", "email_sent_at", "updated_at"])
+        _email_after_commit(invitation, email_token)
 
 
 @retry_on_deadlock
@@ -423,12 +533,15 @@ def accept_invitation(token, *, user=None, password="", first_name="", last_name
     Turn an invitation into an ACTIVE membership. Returns the membership.
 
     ``user`` is the signed-in user (existing account; their email must be the
-    invited one). Without it, an address that has no account yet creates one with
-    ``password``; an address that has an account must sign in (``login_required``).
+    invited one), with either link. Without it, an address that has an account
+    must sign in (``login_required``); an address that has none creates one with
+    ``password``, but only through the EMAILED link (the copy link answers
+    ``email_confirmation_required``). Accepting through the emailed link records
+    the email as verified; the copy link never does.
     All or nothing: any failure leaves no user, membership or audit row, and the
     invitation stays as it was.
     """
-    invitation_id, company_id = _find(token)
+    invitation_id, company_id, kind = _find(token)
     with transaction.atomic():
         company = _lock_company(company_id)  # the company first, then the invitation
         invitation = (
@@ -436,12 +549,11 @@ def accept_invitation(token, *, user=None, password="", first_name="", last_name
             .select_related("invited_by")
             .get(pk=invitation_id)
         )
-        # The row was found before it was locked. A resend that committed in between
-        # replaced the digest: the link the caller holds is dead.
-        if invitation.token_digest != tokens.digest(token):
-            raise AccessValidationError(
-                "invitation_not_found", "This invitation link is not valid."
-            )
+        # The row was found before it was locked. A resend (or, for the emailed
+        # link, a send-link) that committed in between replaced the digest of the
+        # link the caller holds: it is dead.
+        if _current_digest(invitation, kind) != tokens.digest(token):
+            raise _not_found()
         _usable(invitation)
         if company.status == Company.Status.SUSPENDED:
             raise AccessDenied("company_suspended", "This company is suspended.")
@@ -455,6 +567,12 @@ def accept_invitation(token, *, user=None, password="", first_name="", last_name
             account = User.objects.get(pk=user.pk)
         elif account is not None:
             raise AccessDenied("login_required", "Sign in to accept this invitation.")
+        elif kind != EMAILED:
+            # H1: the copy link is in the inviter's hands; it cannot prove the mailbox.
+            raise AccessDenied(
+                "email_confirmation_required",
+                "Open the invitation link sent to your email to create your account.",
+            )
         else:
             account = _register(invitation.email, password, first_name, last_name)
 
@@ -490,7 +608,21 @@ def accept_invitation(token, *, user=None, password="", first_name="", last_name
         invitation.accepted_at = timezone.now()
         invitation.membership = membership
         invitation.save(update_fields=["state", "accepted_at", "membership", "updated_at"])
+        if kind == EMAILED:  # the emailed link proves the mailbox; the copy link never does
+            _record_email_verified(account)
     return CompanyMembership.objects.get(pk=membership.pk)
+
+
+def _record_email_verified(account):
+    """
+    Inside the acceptance transaction, after the company and invitation locks. The user row is
+    locked last (this UPDATE): nothing that locks a user row waits for a company row, so there is
+    no cycle (Step 6 creation and password changes lock the user, then only their own rows).
+    An earlier verification is kept.
+    """
+    User.objects.filter(pk=account.pk, email_verified_at__isnull=True).update(
+        email_verified_at=timezone.now()
+    )
 
 
 def _current_inviter(invitation, company):
@@ -512,9 +644,14 @@ def _current_inviter(invitation, company):
 
 
 def _register(email, password, first_name, last_name):
+    try:  # the profile's name rule (Step 5), both names optional here
+        first_name = clean_person_name(first_name, "first_name", required=False)
+        last_name = clean_person_name(last_name, "last_name", required=False)
+    except ProfileError as exc:
+        raise AccessValidationError(exc.code, exc.message) from None
     if not password:
         raise AccessValidationError("password_required", "Choose a password.")
-    candidate = User(email=email, first_name=first_name[:150], last_name=last_name[:150])
+    candidate = User(email=email, first_name=first_name, last_name=last_name)
     try:
         validate_password(password, user=candidate)
     except ValidationError as exc:
@@ -522,8 +659,7 @@ def _register(email, password, first_name, last_name):
     try:
         with transaction.atomic():
             return User.objects.create_user(
-                email=email, password=password,
-                first_name=first_name[:150], last_name=last_name[:150],
+                email=email, password=password, first_name=first_name, last_name=last_name,
             )
     except IntegrityError:  # an account for this address appeared meanwhile
         raise AccessDenied("login_required", "Sign in to accept this invitation.") from None

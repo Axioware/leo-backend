@@ -1,8 +1,10 @@
 import uuid
 
+from django.contrib.auth.hashers import check_password as check_password_hash
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, router, transaction
+from django.db.models import F
 from django.db.models import ProtectedError
 from django.db.models.functions import Lower
 
@@ -31,6 +33,17 @@ class User(AbstractBaseUser, PermissionsMixin):
     phone = models.CharField(max_length=32, blank=True)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
+    # Set when the person proves they own the address (apps.authn): by following a verification
+    # link, or by completing self-registration through its emailed link. NULL = not verified.
+    # It is NOT a login requirement: invited and existing accounts sign in without it. Never set
+    # by hand; ``verify_existing_accounts`` is the deliberate way to mark existing accounts.
+    email_verified_at = models.DateTimeField(null=True, blank=True)
+    # Ends every session of this account at once when it goes up. Access and refresh tokens
+    # carry the value they were issued under (claim "cv") and stop working when it no longer
+    # matches. Written ONLY as an atomic increment: by ``save()`` below whenever the password
+    # really changes (API, Django admin, management commands, shell), and by
+    # ``apps.authn.sessions.revoke_all_sessions``. Never assigned a value.
+    credentials_version = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     objects = UserManager()
@@ -58,12 +71,113 @@ class User(AbstractBaseUser, PermissionsMixin):
         super().clean()
         self.email = normalize_email(self.email)
 
+    # --- password changes and the credentials version -------------------------------------
+    #
+    # A REAL password change (set_password, set_unusable_password, or assigning a new hash)
+    # is written together with ``credentials_version = credentials_version + 1`` in ONE
+    # UPDATE, so every API session ends whatever path changed the password: the API, the
+    # Django admin form, ``manage.py changepassword`` or the shell. The increment is computed
+    # by the database, so two concurrent changes give +2, never +1.
+    #
+    # STALE INSTANCES. A save that does not change the password never writes ``password``
+    # or ``credentials_version`` (and a full save never writes ``email_verified_at``): a profile edit made from an instance loaded before a reset
+    # cannot put back the old hash or undo the revocation. "Changed" means the hash differs
+    # from the one this instance LOADED (not from the database's current value, which a
+    # stale instance would always differ from).
+    #
+    # HASH UPGRADES (Django re-hashing the same password at login when the hasher settings
+    # change) are not password changes: no increment. The upgrade is written only if the
+    # stored hash is still the one that was verified, so it can never restore a password
+    # that was changed meanwhile.
+    #
+    # QuerySet.update() / bulk_update() / raw SQL bypass all of this: an architecture test
+    # forbids writing these two columns that way outside this module and apps.authn.sessions.
+
+    MANAGED_COLUMNS = frozenset({"password", "credentials_version"})
+    # Written by apps.authn only (verification, registration, reset), never by hand: a FULL save
+    # leaves it out, so a stale instance cannot clear a verification recorded meanwhile. A save
+    # that names it in update_fields still writes it.
+    SERVER_MANAGED = frozenset({"email_verified_at"})
+    _loaded_password = None  # the hash as loaded from the database (None: not loaded)
+    _hash_upgrade = False
+
+    @classmethod
+    def from_db(cls, db, field_names, values, *, fetch_mode=None):
+        instance = super().from_db(db, field_names, values, fetch_mode=fetch_mode)
+        if "password" in instance.__dict__:
+            instance._loaded_password = instance.password
+        return instance
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        if fields is None or "password" in fields:
+            self._loaded_password = self.password
+            self._hash_upgrade = False
+
+    def check_password(self, raw_password):
+        """Django's check, with the re-hash marked as an upgrade (see above), not a change."""
+
+        def setter(raw):
+            self.set_password(raw)
+            self._password = None  # as in Django: not a password change (no password_changed signal)
+            self._hash_upgrade = True
+            self.save(update_fields=["password"])
+
+        return check_password_hash(raw_password, self.password, setter)
+
+    def _password_changed(self):
+        if "password" not in self.__dict__:  # deferred and never loaded: untouched
+            return False
+        return self.password != self._loaded_password
+
     def save(self, *args, **kwargs):
         # Guarantees stored emails are normalised no matter how the instance
         # was created (manager, admin, serializers, plain User(...).save()).
         # QuerySet.update() and bulk_create() bypass save() by design.
         self.email = normalize_email(self.email)
-        super().save(*args, **kwargs)
+        if self._state.adding or kwargs.get("force_insert"):
+            super().save(*args, **kwargs)  # a new row: everything is written, version starts at 0
+            self._loaded_password, self._hash_upgrade = self.password, False
+            return
+        update_fields = kwargs.pop("update_fields", None)
+        if update_fields is None:  # as Django does: a full save writes the loaded (non-deferred) fields
+            deferred = self.get_deferred_fields()
+            fields = {f.name for f in self._meta.concrete_fields if not f.primary_key and f.attname not in deferred}
+            fields -= self.SERVER_MANAGED
+        else:
+            fields = {self._meta.get_field(name).name for name in update_fields}
+        wants_password = "password" in fields
+        fields -= self.MANAGED_COLUMNS
+        changed = wants_password and self._password_changed()
+        using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+        version_before = self.__dict__.get("credentials_version")
+        try:
+            with transaction.atomic(using=using):
+                if changed and self._hash_upgrade:
+                    self._write_hash_upgrade(using)
+                elif changed:
+                    fields |= self.MANAGED_COLUMNS
+                    self.credentials_version = F("credentials_version") + 1
+                if fields:
+                    super().save(*args, update_fields=sorted(fields), **kwargs)
+                if changed and not self._hash_upgrade:
+                    self.refresh_from_db(using=using, fields=["credentials_version"])
+                    self._loaded_password = self.password
+        except BaseException:
+            if changed and not self._hash_upgrade:
+                self.credentials_version = version_before  # never leave the F() expression behind
+            raise
+        finally:
+            self._hash_upgrade = False
+
+    def _write_hash_upgrade(self, using):
+        upgraded = type(self)._base_manager.using(using).filter(
+            pk=self.pk, password=self._loaded_password
+        ).update(password=self.password)
+        if upgraded:
+            self._loaded_password = self.password
+        else:  # the password was changed meanwhile: keep the database's, never the old one
+            self.refresh_from_db(using=using, fields=["password", "credentials_version"])
 
     def get_full_name(self):
         return f"{self.first_name} {self.last_name}".strip()
@@ -97,6 +211,23 @@ class Company(models.Model):
     )
     timezone = models.CharField(
         max_length=64, default="UTC", validators=[validate_iana_timezone]
+    )
+    # Stage 10, step 6: the account that created this workspace through the self-service
+    # endpoint (POST /api/v1/auth/me/workspaces/), and ONLY that. Registration, operator
+    # (create_workspace) and older workspaces keep NULL, so the per-account creation limit
+    # counts endpoint creations alone. Never changes after creation; not editable in forms;
+    # PROTECT like every other link to an account (a creator always keeps a membership row).
+    created_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="created_workspaces",
+        help_text=(
+            "Account that created this workspace through self-service; NULL for registration, "
+            "operator and older workspaces."
+        ),
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

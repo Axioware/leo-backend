@@ -19,7 +19,7 @@ from apps.accounts.models import CompanyMembership, JobRole, MembershipJobRole, 
 from apps.invitations import services
 from apps.invitations.models import Invitation
 
-from .helpers import api, invite, refused
+from .helpers import api, emailed, invite, refused
 
 pytestmark = pytest.mark.django_db
 
@@ -32,8 +32,9 @@ def spec(code, effect="grant", value=""):
 
 
 def accept_new(result, **kwargs):
+    """A brand-new account accepts, through the EMAILED link (the copy link cannot create one)."""
     kwargs.setdefault("password", PASSWORD)
-    return services.accept_invitation(result.token, **kwargs)
+    return services.accept_invitation(emailed(result), **kwargs)
 
 
 def state_of(ivt):
@@ -128,11 +129,12 @@ def test_the_audit_log_shows_who_set_what(ivt):
 
 def test_the_password_is_validated_and_required(ivt):
     result = invite(ivt)
+    token = emailed(result)
     for password, code in (("", "password_required"), ("short", "invalid_password"),
                            ("password", "invalid_password"), ("12345678901", "invalid_password"),
                            ("newbie@example.com", "invalid_password")):
         before = state_of(ivt)
-        assert refused(lambda: services.accept_invitation(result.token, password=password)) == code
+        assert refused(lambda: services.accept_invitation(token, password=password)) == code
         assert state_of(ivt) == before
     assert accept_new(result)
 
@@ -211,7 +213,10 @@ def test_resending_kills_the_old_link_even_for_a_caller_already_past_the_lookup(
 
     def lock_after_a_resend(company_id):
         monkeypatch.setattr(services, "_lock_company", real)
-        Invitation.objects.filter(pk=old.invitation.pk).update(token_digest="0" * 64)
+        # what a resend does: both links replaced
+        Invitation.objects.filter(pk=old.invitation.pk).update(
+            token_digest="0" * 64, email_token_digest="1" * 64
+        )
         return real(company_id)
 
     monkeypatch.setattr(services, "_lock_company", lock_after_a_resend)
