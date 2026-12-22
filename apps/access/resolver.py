@@ -129,5 +129,25 @@ def get_effective_many(memberships):
     return result
 
 
+def get_effective_with_overrides(membership):
+    """
+    ``(EffectivePermissions, stored override rows)`` for one membership, from ONE query: what
+    ``get_effective`` gives (same ``resolve_values``, same rules: Admins and non-active
+    memberships ignore their rows) plus the rows themselves, as
+    ``(code, permission_is_active, effect, value)`` ordered by code, for a member's access card
+    (Stage 11.2). Rows are returned even where they have no effect (an Admin's, a retired
+    permission's), because they are still stored.
+    """
+    rows = tuple(
+        MembershipPermission.objects.filter(company_id=membership.company_id, membership_id=membership.pk)
+        .order_by("permission__code")
+        .values_list("permission__code", "permission__is_active", "effect", "value")
+    )
+    active = membership.status == _ACTIVE
+    used = rows if active and membership.access_level != registry.ADMIN else ()
+    values = resolve_values(membership.access_level, active, used)
+    return EffectivePermissions(membership.access_level, active, MappingProxyType(values)), rows
+
+
 def has_perm(membership, code, minimum=None):
     return get_effective(membership).allows(code, minimum)

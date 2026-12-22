@@ -484,6 +484,21 @@ def active_job_roles(membership):
 MEMBER_ORDER = ("user__first_name", "user__last_name", "user__email", "pk")
 
 
+def active_member(company_id, membership_id):
+    """
+    One member of the company as the members list would show them (ACTIVE membership, ACTIVE
+    account), or None: pending, removed, disabled, unknown and another company's memberships all
+    look alike. No job roles loaded (Stage 11.2 access card).
+    """
+    return (
+        CompanyMembership.objects.filter(
+            pk=membership_id, company_id=company_id,
+            status=CompanyMembership.Status.ACTIVE, user__is_active=True,
+        )
+        .first()
+    )
+
+
 def active_members(company_id):
     """
     The people of one company as its members list shows them: ACTIVE memberships of ACTIVE

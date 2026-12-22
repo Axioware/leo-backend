@@ -845,6 +845,34 @@ def change_access_level(actor, target, new_level):
         return AccessResult(True, (entry,))
 
 
+@retry_on_deadlock
+def change_member_access_level(actor, company_id, membership_id, new_level):
+    """
+    ``change_access_level`` for the company API (Stage 11.2): the target must be an ACTIVE
+    membership of an ACTIVE account of ``company_id`` (the members list's people), else
+    ``member_not_found``, checked before any lock and again under the company lock, so a removal
+    committed meanwhile is seen. Then exactly ``change_access_level`` (its rules, lock order,
+    ceiling and audit entry). Returns ``(target, AccessResult)``.
+
+    The company row is locked here first, as ``_open`` does next in the same transaction, so the
+    lock order is unchanged. The target's account is read, not locked (as for job roles).
+    """
+    def listed():
+        return CompanyMembership.objects.filter(
+            pk=membership_id, company_id=company_id, status=Status.ACTIVE, user__is_active=True
+        ).first()
+
+    with transaction.atomic():
+        if listed() is None:
+            raise AccessValidationError("member_not_found", "No such member.")
+        Company.objects.select_for_update(no_key=True).get(pk=company_id)
+        target = listed()
+        if target is None:
+            raise AccessValidationError("member_not_found", "No such member.")
+        result = change_access_level(actor, target, new_level)
+        return CompanyMembership.objects.get(pk=target.pk), result
+
+
 # --- membership status -------------------------------------------------------
 
 
@@ -1087,3 +1115,58 @@ def clear_permission_override(actor, target, code):
         return current
 
     return _apply_overrides(actor, target, build)
+
+
+# --- one override of a listed member, for the company API (Stage 11.2, step 3) ----------------
+
+
+def _listed_member(company_id, membership_id):
+    return CompanyMembership.objects.filter(
+        pk=membership_id, company_id=company_id, status=Status.ACTIVE, user__is_active=True
+    ).first()
+
+
+def _change_listed_member(company_id, membership_id, change):
+    """
+    Run ``change(target)`` for an ACTIVE membership of an ACTIVE account of ``company_id``, as
+    ``change_member_access_level`` does: checked before any lock and again under the company lock
+    (taken here first, as ``_open`` does next in the same transaction), else ``member_not_found``.
+    Returns ``(fresh target, result)``. Call inside atomic().
+    """
+    if _listed_member(company_id, membership_id) is None:
+        raise AccessValidationError("member_not_found", "No such member.")
+    Company.objects.select_for_update(no_key=True).get(pk=company_id)
+    target = _listed_member(company_id, membership_id)
+    if target is None:
+        raise AccessValidationError("member_not_found", "No such member.")
+    result = change(target)
+    return CompanyMembership.objects.get(pk=target.pk), result
+
+
+@retry_on_deadlock
+def set_member_permission_override(actor, company_id, membership_id, spec):
+    """
+    ``set_permission_override`` for the company API: one override of one listed member (see
+    ``_change_listed_member``), with every rule of the override services (authorization re-read
+    under the company and permission locks, ceiling, Admin-only grants, Read Only clamp, retired
+    and unknown codes, one audit entry per real change). Returns ``(target, AccessResult)``.
+    """
+    with transaction.atomic():
+        return _change_listed_member(
+            company_id, membership_id, lambda target: set_permission_override(actor, target, spec)
+        )
+
+
+@retry_on_deadlock
+def clear_member_permission_override(actor, company_id, membership_id, code):
+    """
+    ``clear_permission_override`` for the company API. ``code`` must be in the permission catalog
+    (a retired permission's stored override can still be cleared), else ``unknown_permission``.
+    Nothing stored for it: a no-op (no audit entry). Returns ``(target, AccessResult)``.
+    """
+    if not Permission.objects.filter(code=code).exists():
+        raise AccessValidationError("unknown_permission", f"Unknown permission {code}.")
+    with transaction.atomic():
+        return _change_listed_member(
+            company_id, membership_id, lambda target: clear_permission_override(actor, target, code)
+        )

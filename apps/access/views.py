@@ -28,6 +28,7 @@ from apps.accounts.serializers import (
 )
 from apps.accounts.services import (
     active_job_roles,
+    active_member,
     active_members,
     assign_member_job_role,
     company_job_roles,
@@ -35,12 +36,25 @@ from apps.accounts.services import (
 )
 from apps.common.drf import NoStoreMixin, get_tenant
 
-from . import resolver
+from . import registry, resolver
 from .actors import Actor
 from .drf_permissions import MEMBER_ONLY, effective_permissions
 from .drf_views import CompanyAPIView, CompanyReadOnlyModelViewSet
 from .exceptions import AccessDenied, AccessValidationError
-from .serializers import CompanyContextSerializer, MemberAccessSerializer
+from .services import (
+    OverrideSpec,
+    change_member_access_level,
+    clear_member_permission_override,
+    set_member_permission_override,
+)
+from .serializers import (
+    AccessLevelChangeSerializer,
+    CompanyContextSerializer,
+    MemberAccessCardSerializer,
+    PermissionOverrideSetSerializer,
+    MemberAccessSerializer,
+    PermissionDefinitionSerializer,
+)
 
 
 class CompanyMeView(NoStoreMixin, CompanyAPIView):
@@ -213,4 +227,139 @@ class MemberJobRoleDetailView(NoStoreMixin, _ServiceErrorsMixin, CompanyAPIView)
     @extend_schema(request=None, responses={204: None, 403: ERROR, 404: ERROR})
     def delete(self, request, company_id, membership_id, job_role_id):
         unassign_member_job_role(Actor.api(request.membership), request.company.pk, membership_id, job_role_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# --- member access management, read side (Stage 11.2, step 1) ------------------------------------
+#
+#     GET /api/v1/companies/{company_id}/permissions/catalog/                    any active member
+#     GET /api/v1/companies/{company_id}/members/{membership_id}/access/         access managers
+#
+# The catalog is the permission registry itself (code, not company data). The access card shows a
+# member's level, effective permissions (the resolver's) and stored overrides (D1), only to Admins
+# and members whose effective permissions include team.manage_access, resolved on this request.
+
+
+class PermissionCatalogView(NoStoreMixin, CompanyAPIView):
+    """
+    Every permission the access matrix offers, in registry order (grouped by ``module``), with its
+    kind, choices, per-level defaults and grant restrictions. The same for every company and every
+    member: it holds no stored data (``/me/`` already shows every member each code's value).
+    """
+
+    permission_required = MEMBER_ONLY
+
+    @extend_schema(responses=PermissionDefinitionSerializer(many=True))
+    def get(self, request, company_id):
+        return Response(PermissionDefinitionSerializer(registry.all_definitions(), many=True).data)
+
+
+class MemberAccessView(NoStoreMixin, _ServiceErrorsMixin, CompanyAPIView):
+    """
+    One member's access card, for Admins and members holding team.manage_access (others: 403
+    ``not_authorized``, before the member is even looked up). Only ACTIVE members of ACTIVE accounts
+    of this company; anything else is 404 ``member_not_found``. Read only; anyone allowed may also
+    read their own card (editing it stays refused by the access services).
+    """
+
+    permission_required = MEMBER_ONLY
+
+    @extend_schema(responses={200: MemberAccessCardSerializer, 403: ERROR, 404: ERROR})
+    def get(self, request, company_id, membership_id):
+        if not effective_permissions(request, request.tenant).allows(MANAGE_ACCESS):
+            raise AccessDenied("not_authorized", "Only members who manage access can see access cards.")
+        target = active_member(request.company.pk, membership_id)
+        if target is None:
+            raise AccessValidationError("member_not_found", "No such member.")
+        return Response(_access_card(target))
+
+
+def _access_card(target):
+    """The access card of ``target`` (a membership loaded for this request)."""
+    effective, rows = resolver.get_effective_with_overrides(target)
+    card = {
+        "membership": target,
+        "permissions": dict(effective.values),
+        "overrides": [
+            {"code": code, "effect": effect, "value": value, "retired": not is_active}
+            for code, is_active, effect, value in rows
+        ],
+    }
+    return MemberAccessCardSerializer(card).data
+
+
+class MemberAccessLevelView(NoStoreMixin, _ServiceErrorsMixin, CompanyAPIView):
+    """
+    PUT /api/v1/companies/{company_id}/members/{membership_id}/access-level/  {"access_level": ...}
+
+    Change another member's access level (Stage 11.2, step 2) with ``change_access_level``: the
+    service authorizes under the company lock (Admin or team.manage_access; never yourself; only
+    an Admin changes an Admin or makes one; a manager's grant ceiling; the last Admin stays) and
+    writes one AccessChangeLog entry. The same level again is a success that writes nothing.
+    Returns the member's access card as it is after the change.
+    """
+
+    permission_required = MEMBER_ONLY
+
+    @extend_schema(
+        request=AccessLevelChangeSerializer,
+        responses={200: MemberAccessCardSerializer, 400: ERROR, 403: ERROR, 404: ERROR},
+    )
+    def put(self, request, company_id, membership_id):
+        body = request.data
+        if not isinstance(body, dict):
+            return _error("Send a JSON object with access_level.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        if set(body) - {"access_level"}:
+            return _error("Only access_level can be sent.", "unknown_field", status.HTTP_400_BAD_REQUEST)
+        if "access_level" not in body or not isinstance(body["access_level"], str):
+            return _error("access_level is required.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        data = AccessLevelChangeSerializer(data=body)
+        if not data.is_valid():
+            return _error("access_level must be admin, user or read_only.", "invalid_access_level",
+                          status.HTTP_400_BAD_REQUEST)
+        target, _ = change_member_access_level(
+            Actor.api(request.membership), request.company.pk, membership_id, data.validated_data["access_level"],
+        )
+        return Response(_access_card(target))
+
+
+class MemberPermissionOverrideView(NoStoreMixin, _ServiceErrorsMixin, CompanyAPIView):
+    """
+    PUT    /api/v1/companies/{company_id}/members/{membership_id}/permissions/{code}/  {"effect", "value"}
+    DELETE /api/v1/companies/{company_id}/members/{membership_id}/permissions/{code}/
+
+    Set, change or clear ONE stored override of another member (Stage 11.2, step 3) with
+    ``set_permission_override`` / ``clear_permission_override``: the services authorize under the
+    company lock and again under the permission locks (Admin or team.manage_access; never yourself;
+    only an Admin for an Admin, who takes no overrides; a manager's grant ceiling; Admin-only grants;
+    the Read Only clamp; unknown and retired permissions refused) and write one AccessChangeLog
+    entry per real change. Setting what is already stored, or clearing what is not, writes nothing.
+    PUT returns the member's access card; DELETE returns 204.
+    """
+
+    permission_required = MEMBER_ONLY
+
+    @extend_schema(
+        request=PermissionOverrideSetSerializer,
+        responses={200: MemberAccessCardSerializer, 400: ERROR, 403: ERROR, 404: ERROR},
+    )
+    def put(self, request, company_id, membership_id, code):
+        body = request.data
+        if not isinstance(body, dict):
+            return _error("Send a JSON object with effect.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        if set(body) - {"effect", "value"}:
+            return _error("Only effect and value can be sent.", "unknown_field", status.HTTP_400_BAD_REQUEST)
+        if not isinstance(body.get("effect"), str) or not isinstance(body.get("value", ""), str):
+            return _error("effect (and value) must be text.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        data = PermissionOverrideSetSerializer(data=body)
+        if not data.is_valid():
+            return _error("effect must be grant or deny; value at most 50 characters.", "invalid_override_value",
+                          status.HTTP_400_BAD_REQUEST)
+        spec = OverrideSpec(code, data.validated_data["effect"], data.validated_data["value"])
+        target, _ = set_member_permission_override(Actor.api(request.membership), request.company.pk, membership_id, spec)
+        return Response(_access_card(target))
+
+    @extend_schema(request=None, responses={204: None, 400: ERROR, 403: ERROR, 404: ERROR})
+    def delete(self, request, company_id, membership_id, code):
+        clear_member_permission_override(Actor.api(request.membership), request.company.pk, membership_id, code)
         return Response(status=status.HTTP_204_NO_CONTENT)
