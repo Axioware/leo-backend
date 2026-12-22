@@ -1,4 +1,4 @@
-# Stage 11.4 — Member Availability and Time Off (Phase 1: data layer; implemented; uncommitted)
+# Stage 11.4 — Member Availability and Time Off (Phase 1: data layer; implemented; committed)
 
 Phase 1 adds the data layer only: models, the migration, database constraints, the audit-log
 infrastructure, read services, `availability_at`, tests and this note. **It adds no API, no
