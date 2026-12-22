@@ -1,4 +1,4 @@
-# Stage 11.2 – Member Access Management API (implemented; uncommitted)
+# Stage 11.2 – Member Access Management API (implemented; committed)
 
 Stage 11.2 adds an API for the **Settings → Team** access matrix. With it, an authorised member can:
 
@@ -409,7 +409,9 @@ catalog or its defaults.
   cache. Throttling of these endpoints is not configured (the global defaults apply) and is left
   for the production-hardening stage.
 * Pending-access approval (D3), member removal and handover (Stage 11.3), and full-matrix PUT
-  (D2) are out of scope.
+  (D2) are out of scope. Member removal is documented in
+  `stage11-3-member-removal-implementation-note.md`. These Stage 11.2 endpoints still answer 404
+  for a target whose account is disabled, while removal accepts such a target.
 * OpenAPI: the schema describes all five operations correctly (request bodies, 200/204 bodies,
   documented 400/403/404 `Error` bodies). Two minor gaps were left unchanged, to avoid editing
   implementation files in a documentation step:

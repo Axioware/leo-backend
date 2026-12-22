@@ -42,7 +42,9 @@ Stage 8.1 first-activation replay. If the responsible inviter has lost authority
 authorized member can recover the invitation by resending it, which makes them the responsible inviter.
 
 ## Open LEO questions
-Who may resend/cancel others' invitations; re-inviting removed members (refused: `already_member`); seat limits;
+Who may resend/cancel others' invitations (still open in general; only the Stage 11.3 member-removal flow now revokes or
+takes over the removed member's pending invitations, our own choice: see `stage11-3-member-removal-implementation-note.md`);
+re-inviting removed members (refused: `already_member`); seat limits;
 accepting creates the account but returns no tokens: the new member then signs in through `POST /api/v1/auth/login/`
 (Stage 10 Step 3) (whether LEO signs the invitee in directly is unknown); no separate invitation audit table
 (access changes are audited in AccessChangeLog); `invited_by` column on `company_memberships` not added.
