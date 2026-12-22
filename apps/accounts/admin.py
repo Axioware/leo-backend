@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.forms.models import BaseInlineFormSet
 
 from .models import Company, CompanyMembership, JobRole, MembershipJobRole, User
-from .services import assign_job_role, unassign_job_role
+from .services import assign_job_role, ensure_default_job_roles, unassign_job_role
 
 
 @admin.register(User)
@@ -54,6 +54,14 @@ class CompanyAdmin(admin.ModelAdmin):
     # account's self-service workspace limit.
     readonly_fields = ("id", "created_by", "created_at", "updated_at")
     ordering = ("name",)
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if not change:
+            # A company added here starts with the default job roles, like a provisioned one.
+            # The admin's change view runs in one transaction, so a failure here also undoes
+            # the new company; the helper is idempotent and adds missing roles only.
+            ensure_default_job_roles(obj)
 
     def has_delete_permission(self, request, obj=None):
         # Companies are suspended, never deleted (history must be preserved).

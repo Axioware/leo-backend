@@ -748,6 +748,36 @@ def _identity(ctx):
     return {"actor": actor_m, "operator": operator, "source": ctx.actor.source}
 
 
+@dataclass(frozen=True)
+class MemberChange:
+    """What ``open_member_change`` hands back: the locked target and who to record as acting."""
+
+    target: CompanyMembership
+    actor: CompanyMembership | None  # the acting membership to record (None for system/operator)
+    operator: User | None  # recorded only for an operator acting without a membership here
+    source: str
+
+
+def open_member_change(actor, target):
+    """
+    Lock and authorize a change ABOUT another member that is not stored here (Stage 11.1: job
+    roles). Exactly the rules of an access change, from the same code: company row locked first,
+    then the target, then the acting membership (``_open``); the actor's overrides re-read under
+    that lock; then ``_authorize(needs_admin=False)``: nobody changes themselves (Admins
+    included), only an Admin or a holder of ``team.manage_access`` changes others, only an Admin
+    changes an Admin, operator and system actors are trusted.
+
+    Writes nothing. Call inside ``transaction.atomic()``; the caller then takes any further
+    locks it needs (after these) and writes. Raises AccessDenied / AccessValidationError.
+    """
+    ctx = _open(actor, target)
+    if _limited(ctx):
+        _read_overrides(ctx)  # refreshes ctx.actor_rows under the company lock
+    _authorize(ctx, needs_admin=False)
+    identity = _identity(ctx)
+    return MemberChange(ctx.target, identity["actor"], identity["operator"], identity["source"])
+
+
 def _log(ctx, kind, old="", new="", permission=None):
     # The next number for this target, in the same INSERT (no extra query). Safe
     # because every writer holds the company lock; a unique constraint backs it.

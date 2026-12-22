@@ -24,6 +24,9 @@ RAW_FOREIGN_KEYS = {
     "invitations_company_invited_by_fk", "invitations_company_membership_fk",
     "invitations_company_revoked_by_fk", "invitations_ijr_company_invitation_fk",
     "invitations_ijr_company_job_role_fk",
+    # Stage 11.1: the job-role change log
+    "accounts_jrlog_company_target_fk", "accounts_jrlog_company_actor_fk",
+    "accounts_jrlog_company_job_role_fk",
 }
 EXPECTED_CHECKS = {
     "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",
@@ -204,8 +207,10 @@ def test_only_the_expected_trigger_and_function_exist():
     )
     assert sorted(triggers) == [
         ("access_accesschangelog", "access_accesschangelog_append_only_trg"),
+        ("accounts_membershipjobrolechangelog", "accounts_membershipjobrolechangelog_append_only_trg"),
         ("teams_teamchangelog", "teams_teamchangelog_append_only_trg"),
     ]
     assert sorted(functions) == [
-        ("access_accesschangelog_append_only",), ("teams_teamchangelog_append_only",),
+        ("access_accesschangelog_append_only",), ("accounts_membershipjobrolechangelog_append_only",),
+        ("teams_teamchangelog_append_only",),
     ]

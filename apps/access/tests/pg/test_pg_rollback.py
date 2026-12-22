@@ -33,6 +33,9 @@ ACCOUNTS_3 = "0003_companymembership_access_level_jobrole_and_more"
 ACCOUNTS_4 = "0004_user_email_verified_at"
 ACCOUNTS_5 = "0005_user_credentials_version"
 ACCOUNTS_6 = "0006_company_created_by"
+ACCOUNTS_7 = "0007_membershipjobrolechangelog"
+JOB_ROLE_LOG = "accounts_membershipjobrolechangelog"
+JOB_ROLE_LOG_FUNCTION = "accounts_membershipjobrolechangelog_append_only"
 INVITATIONS_2 = "0002_invitation_email_token_digest"
 ACCESS_2 = "0002_changelog_sequence_and_approval"
 ACCESS_3 = "0003_approval_rollback_guard"
@@ -97,9 +100,9 @@ def test_rollback_and_reapply_access_0001(seeded):
         assert "Unapplying access.0001_initial" in output
         assert table_names() == sorted(unrelated)  # exactly the three tables are gone
         reduced = fingerprint()
-        # Only the teams append-only trigger (another app) is left.
-        assert [f[0] for f in reduced["functions"]] == [TEAM_FUNCTION]
-        assert [t[0] for t in reduced["triggers"]] == ["teams_teamchangelog"]
+        # Only the append-only triggers of other apps (job-role log, teams) are left.
+        assert [f[0] for f in reduced["functions"]] == [JOB_ROLE_LOG_FUNCTION, TEAM_FUNCTION]
+        assert [t[0] for t in reduced["triggers"]] == [JOB_ROLE_LOG, "teams_teamchangelog"]
         assert shape(reduced) == shape(fingerprint(exclude_tables=ACCESS_TABLES))
         assert shape(reduced) == {
             k: [i for i in baseline[k] if i[0] not in ACCESS_TABLES] for k in SHAPE
@@ -122,9 +125,9 @@ def test_rollback_and_reapply_access_0001(seeded):
 def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert not connection.in_atomic_block
     baseline = fingerprint()
-    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES
+    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES | {JOB_ROLE_LOG}
     unrelated = [t for t in table_names() if t not in gone and t not in (MEMBERSHIP, USER, COMPANY)]
-    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}')))"}
+    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}', '{ACCOUNTS_7}')))"}
     records = data_snapshot(unrelated, where=where)
     companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
     memberships = data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]})
@@ -134,7 +137,7 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
 
     assert planned(("accounts", ACCOUNTS_2)) == [
         ("teams.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),
-        (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        (f"accounts.{ACCOUNTS_7}", True), (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
         (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
@@ -196,12 +199,13 @@ def test_rollback_and_reapply_accounts_0006_keeps_every_company(seeded):
     created = Company.objects.create(name="Self service", slug="self-service", created_by=creator)
     assert Company.objects.filter(created_by__isnull=True).exists()  # older companies stay NULL
     baseline = fingerprint()
-    unrelated = [t for t in table_names() if t != COMPANY]
-    where = {"django_migrations": f"NOT (t.app = 'accounts' AND t.name = '{ACCOUNTS_6}')"}
+    # accounts.0007 (the job-role log, empty here) depends on 0006, so it is reversed first.
+    unrelated = [t for t in table_names() if t not in (COMPANY, JOB_ROLE_LOG)]
+    where = {"django_migrations": f"NOT (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_6}', '{ACCOUNTS_7}'))"}
     records = data_snapshot(unrelated, where=where)
     companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
 
-    assert planned(("accounts", ACCOUNTS_5)) == [(f"accounts.{ACCOUNTS_6}", True)]
+    assert planned(("accounts", ACCOUNTS_5)) == [(f"accounts.{ACCOUNTS_7}", True), (f"accounts.{ACCOUNTS_6}", True)]
     try:
         output = guarded_migrate("accounts", ACCOUNTS_5.split("_")[0])
         assert f"Unapplying accounts.{ACCOUNTS_6}" in output
@@ -210,8 +214,9 @@ def test_rollback_and_reapply_accounts_0006_keeps_every_company(seeded):
             {c[1] for c in baseline["columns"] if c[0] == COMPANY} - {"created_by_id"})
         assert not [i for i in reduced["indexes"] if i[0] == COMPANY and "created_by" in str(i)]
         assert not [c for c in reduced["constraints"] if c[0] == COMPANY and "created_by" in str(c)]
-        assert shape(fingerprint(exclude_tables={COMPANY})) == {
-            k: [i for i in baseline[k] if i[0] != COMPANY] for k in SHAPE
+        assert JOB_ROLE_LOG not in table_names()
+        assert shape(fingerprint(exclude_tables={COMPANY, JOB_ROLE_LOG})) == {
+            k: [i for i in baseline[k] if i[0] not in (COMPANY, JOB_ROLE_LOG)] for k in SHAPE
         }
         assert data_snapshot([COMPANY], without_columns=NO_CREATOR) == companies
         assert data_snapshot(unrelated, where=where) == records
@@ -421,3 +426,51 @@ def test_a_refusal_never_touches_the_append_only_trigger(seeded):
     finally:
         guarded_migrate("access")
     assert [t for t in fingerprint()["triggers"] if t[0] == LOG] == before and before
+
+
+# --- accounts.0007: the job-role change log (Stage 11.1) ------------------------------------------
+
+
+def test_rollback_and_reapply_accounts_0007_while_the_log_is_empty(seeded):
+    """Reversing drops the log table, its trigger and function only; every other table, row and
+    schema object stays. Reapplying restores the identical schema."""
+    assert not connection.in_atomic_block
+    assert count(JOB_ROLE_LOG) == 0
+    baseline = fingerprint()
+    others = [t for t in table_names() if t != JOB_ROLE_LOG]
+    where = {"django_migrations": f"NOT (t.app = 'accounts' AND t.name = '{ACCOUNTS_7}')"}
+    records = data_snapshot(others, where=where)
+
+    assert planned(("accounts", ACCOUNTS_6)) == [(f"accounts.{ACCOUNTS_7}", True)]
+    try:
+        output = guarded_migrate("accounts", ACCOUNTS_6.split("_")[0])
+        assert f"Unapplying accounts.{ACCOUNTS_7}" in output
+        assert JOB_ROLE_LOG not in table_names()
+        assert rows("SELECT count(*) FROM pg_proc WHERE proname = %s", [JOB_ROLE_LOG_FUNCTION]) == [(0,)]
+        assert shape(fingerprint(exclude_tables={JOB_ROLE_LOG})) == {
+            k: [i for i in baseline[k] if i[0] != JOB_ROLE_LOG] for k in SHAPE
+        }
+        assert data_snapshot(others, where=where) == records
+        assert ACCOUNTS_7 not in applied("accounts")
+    finally:
+        output = guarded_migrate()
+
+    assert f"Applying accounts.{ACCOUNTS_7}" in output
+    assert fingerprint() == baseline and pending_forward() == []
+    assert data_snapshot(others, where=where) == records
+
+
+def test_rollback_of_accounts_0007_is_refused_while_the_log_has_rows(seeded):
+    """The guard runs first in reverse: nothing is dropped, every row and the schema stay."""
+    from apps.accounts.services import assign_member_job_role
+
+    role = JobRole.objects.create(company=seeded["c1"], name="Operations", slug="operations")
+    assign_member_job_role(Actor.system(), seeded["c1"].pk, seeded["user"].pk, role.pk)
+    assert count(JOB_ROLE_LOG) == 1
+    before = fingerprint()
+    records = data_snapshot(table_names())
+    with pytest.raises(IrreversibleError) as refusal:
+        guarded_migrate("accounts", ACCOUNTS_6.split("_")[0])
+    assert "accounts.0007" in str(refusal.value) and "job-role audit row" in str(refusal.value)
+    assert fingerprint() == before and data_snapshot(table_names()) == records
+    assert ACCOUNTS_7 in applied("accounts") and pending_forward() == []

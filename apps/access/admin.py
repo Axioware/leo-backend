@@ -39,7 +39,7 @@ from django.core.exceptions import (
 from django.db import OperationalError, router, transaction
 
 from apps.accounts.admin import MembershipJobRoleInline
-from apps.accounts.models import CompanyMembership
+from apps.accounts.models import CompanyMembership, MembershipJobRoleChangeLog
 from apps.common.retry import is_deadlock
 
 from .actors import OPERATOR_PERMISSION, Actor
@@ -257,6 +257,17 @@ class MembershipPermissionAdmin(ReadOnlyAdmin):
     list_filter = ("effect", "company")
     list_select_related = ("membership__user", "permission", "company")
     search_fields = ("membership__user__email", "permission__code")
+
+
+@admin.register(MembershipJobRoleChangeLog)
+class MembershipJobRoleChangeLogAdmin(ReadOnlyAdmin):
+    """Stage 11.1: job-role changes made through the company API (view only)."""
+
+    list_display = ("created_at", "company", "kind", "target", "job_role", "source", "actor", "operator")
+    list_filter = ("source", "kind", "company")
+    list_select_related = ("company", "target__user", "job_role", "actor__user", "operator")
+    search_fields = ("target__user__email", "operator__email")
+    date_hierarchy = "created_at"
 
 
 @admin.register(AccessChangeLog)

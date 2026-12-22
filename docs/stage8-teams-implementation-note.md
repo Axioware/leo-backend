@@ -38,8 +38,12 @@ it; job roles never count. Only an Admin (or the system or a platform operator) 
 
 ## Open items for later decisions
 
-* LEO says only an Admin grants any Team page. Only `team.teams` enforces that so far;
-  `team.invites`, `team.lead_distribution` and `team.default_seats` need the same flag when built.
+* LEO says only an Admin grants any Team page. Resolved in Stage 11.0: `team.invites`,
+  `team.lead_distribution` and `team.default_seats` now carry `admin_grant_only` like
+  `team.teams` (see `stage11-0-foundations-implementation-note.md`). Who may open the Team page
+  itself is still open.
+* Stage 11.0 also excludes switched-off accounts (`User.is_active` false) from the unassigned
+  list and refuses them in `create_team` and `add_member` (`member_not_active`).
 * Teams Round Robin questions in section 12 of the report (rep on two teams, whole team away,
   absence and owed turns) must be answered before the distribution stage.
 * The pending-member grant gap found while testing Stage 8 is fixed in Stage 8.1; see

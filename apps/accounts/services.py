@@ -1,9 +1,20 @@
 """
-Job-role assignment service, and (Stage 10, step 5, at the end of this module) the
-signed-in person's own profile update and workspace list.
+Job-role assignment service, the default job roles of a company (Stage 11.0), and
+(Stage 10, step 5, at the end of this module) the signed-in person's own profile
+update and workspace list.
 
-ALL changes to which job roles a membership holds must go through
-``assign_job_role()`` and ``unassign_job_role()``.
+ALL changes to which job roles a membership holds must go through one of the two
+supported paths in this module:
+
+  * ``assign_job_role()`` / ``unassign_job_role()``: no actor (the Django admin's
+    membership inline, invitation acceptance); not audited;
+  * ``assign_member_job_role()`` / ``unassign_member_job_role()`` (Stage 11.1): an
+    acting member or operator, authorized with the access rules; each real change
+    writes one ``MembershipJobRoleChangeLog`` row.
+
+Both lock the company row first, then the membership, then the job role, and both
+write through ``MembershipJobRole.save()`` / ``delete()``, so the model rules below
+apply to either path.
 
 Why not ``membership.job_roles.add() / remove() / set() / clear()``?
 Django's many-to-many manager works on the through table with bulk SQL: it
@@ -14,7 +25,7 @@ violations as a safety net, but only this module checks the rules and
 serialises writers under a transaction. Direct ``MembershipJobRole.objects
 .create()`` and ``bulk_create()`` likewise are not the supported path.
 
-Both functions are run again from the start if PostgreSQL picks their
+All four functions are run again from the start if PostgreSQL picks their
 transaction as a deadlock victim (``apps.common.retry``), unless the caller
 already has a transaction open.
 
@@ -40,7 +51,7 @@ from django.db.models.functions import Lower
 
 from apps.common.retry import retry_on_deadlock
 
-from .models import Company, CompanyMembership, JobRole, MembershipJobRole, User
+from .models import Company, CompanyMembership, JobRole, MembershipJobRole, MembershipJobRoleChangeLog, User
 from .validators import has_forbidden_characters, validate_phone
 
 
@@ -127,6 +138,198 @@ def unassign_job_role(membership, job_role):
             return False
         assignment.delete()
         return True
+
+
+# --- job roles of another member, through the company API (Stage 11.1) -------------------------
+#
+# ``assign_member_job_role`` / ``unassign_member_job_role`` are what the company API calls. They
+# add an ACTOR to the two functions above and authorize it with the access services' own code
+# (``apps.access.services.open_member_change``), so the rules are the access rules, not a copy:
+#
+#   * nobody changes their own job roles, Admins included (``cannot_edit_self``);
+#   * an Admin, or a member holding team.manage_access, changes other members' job roles;
+#   * only an Admin changes an Admin's job roles (``only_admin_manages_admin``);
+#   * Read Only members and members without team.manage_access cannot (``not_authorized``);
+#     a job role (Manager included) changes nothing: job roles never grant anything.
+#
+# Lock order: company row (FOR NO KEY UPDATE), target membership, acting membership (all in
+# ``open_member_change``, exactly as an access change), then the job role row. Every
+# company-scoped writer takes the company row first, so this cannot deadlock with access,
+# status, Teams, invitation or default-role changes of the same company.
+#
+# Only ACTIVE memberships of ACTIVE accounts are targets (the members list's people); anything
+# else, or another company's membership, is ``member_not_found``. A job role of another company
+# or an unknown id is ``job_role_not_found``. A deactivated role cannot be given
+# (``job_role_inactive``) but can still be taken away. Every real change writes one
+# MembershipJobRoleChangeLog row in the same transaction; a no-op writes nothing.
+
+
+def _target_is_member(membership):
+    return membership.status == CompanyMembership.Status.ACTIVE and User.objects.filter(
+        pk=membership.user_id, is_active=True
+    ).exists()
+
+
+def _open_job_role_change(actor, company_id, membership_id, job_role_id):
+    """Lock, authorize and re-check. Returns (MemberChange, locked JobRole). Call inside atomic()."""
+    from apps.access.exceptions import AccessValidationError
+    from apps.access.services import open_member_change
+
+    # Before any lock, so an id that is not a member here is answered alike for everybody.
+    target = CompanyMembership.objects.filter(pk=membership_id, company_id=company_id).first()
+    if target is None or not _target_is_member(target):
+        raise AccessValidationError("member_not_found", "No such member.")
+    change = open_member_change(actor, target)
+    # Again under the company lock: a removal may have committed while we waited for it.
+    if not _target_is_member(change.target):
+        raise AccessValidationError("member_not_found", "No such member.")
+    role = JobRole.objects.select_for_update().filter(pk=job_role_id, company_id=company_id).first()
+    if role is None:
+        raise AccessValidationError("job_role_not_found", "No such job role.")
+    return change, role
+
+
+def _log_job_role_change(change, role, kind):
+    MembershipJobRoleChangeLog.objects.create(
+        company_id=change.target.company_id, target=change.target, job_role=role, kind=kind,
+        actor=change.actor, operator=change.operator, source=change.source,
+    )
+
+
+@retry_on_deadlock
+def assign_member_job_role(actor, company_id, membership_id, job_role_id):
+    """
+    Give one job role to one other member of the company. Returns ``(target, created)``;
+    ``created`` is False when the member already held it (nothing written, nothing logged).
+    Raises AccessDenied (403) or AccessValidationError: member_not_found, job_role_not_found,
+    job_role_inactive.
+    """
+    from apps.access.exceptions import AccessValidationError
+
+    with transaction.atomic():
+        change, role = _open_job_role_change(actor, company_id, membership_id, job_role_id)
+        if _get_assignment(change.target, role) is not None:
+            return change.target, False
+        if not role.is_active:
+            raise AccessValidationError("job_role_inactive", "This job role is deactivated.")
+        try:
+            with transaction.atomic():  # savepoint: the unique constraint is the backstop
+                MembershipJobRole(membership=change.target, job_role=role).save()
+        except IntegrityError:
+            if _get_assignment(change.target, role) is None:
+                raise
+            return change.target, False
+        _log_job_role_change(change, role, MembershipJobRoleChangeLog.Kind.ASSIGNED)
+        return change.target, True
+
+
+@retry_on_deadlock
+def unassign_member_job_role(actor, company_id, membership_id, job_role_id):
+    """
+    Take one job role away from one other member (also a deactivated role). Returns the target.
+    Raises AccessDenied (403) or AccessValidationError: member_not_found, job_role_not_found,
+    job_role_not_assigned.
+    """
+    from apps.access.exceptions import AccessValidationError
+
+    with transaction.atomic():
+        change, role = _open_job_role_change(actor, company_id, membership_id, job_role_id)
+        assignment = _get_assignment(change.target, role)
+        if assignment is None:
+            raise AccessValidationError("job_role_not_assigned", "The member does not have this job role.")
+        assignment.delete()
+        _log_job_role_change(change, role, MembershipJobRoleChangeLog.Kind.UNASSIGNED)
+        return change.target
+
+
+def company_job_roles(company_id, *, include_inactive=False):
+    """The company's job roles by name; active ones only unless ``include_inactive``."""
+    roles = JobRole.objects.filter(company_id=company_id).order_by("name", "pk")
+    return roles if include_inactive else roles.filter(is_active=True)
+
+
+# --- the default job roles a company starts with (Stage 11.0) ---------------------------------
+#
+# ``ensure_default_job_roles`` is the one place that creates ``JobRole.DEFAULT_ROLES``: called by
+# ``provision_workspace`` (registration, the create_workspace command, self-service workspaces),
+# by the Django admin when a company is added there, and by the ``seed_default_job_roles``
+# backfill command. It only ever ADDS a missing default role. It never renames, reactivates or
+# deletes a role, never touches custom roles and never assigns a role to anybody.
+#
+# A default role is missing when neither its slug nor its name (ignoring case, as the database's
+# unique constraint does) is used by any role of the company, active or not:
+#
+#   present        a role with the slug exists and is active (its name may have been edited)
+#   inactive       a role with the slug exists but was deactivated: left deactivated
+#   name_conflict  the slug is free but another role already has the name: left alone
+#   missing        neither: created (reported as ``created``), or ``would create`` in a plan
+
+DEFAULT_ROLE_PRESENT = "present"
+DEFAULT_ROLE_INACTIVE = "inactive"
+DEFAULT_ROLE_NAME_CONFLICT = "name_conflict"
+DEFAULT_ROLE_MISSING = "missing"
+DEFAULT_ROLE_CREATED = "created"
+
+
+def _default_role_state(company_id):
+    """{slug: (state, pk of the role holding the slug or None)} for the seven defaults. One query."""
+    by_slug, names = {}, set()
+    for pk, slug, lowered, active in JobRole.objects.filter(company_id=company_id).annotate(
+        lowered=Lower("name")
+    ).values_list("pk", "slug", "lowered", "is_active"):
+        by_slug[slug] = (pk, active)
+        names.add(lowered)
+    state = {}
+    for slug, name in JobRole.DEFAULT_ROLES:
+        if slug in by_slug:
+            pk, active = by_slug[slug]
+            state[slug] = (DEFAULT_ROLE_PRESENT if active else DEFAULT_ROLE_INACTIVE, pk)
+        elif name.lower() in names:
+            state[slug] = (DEFAULT_ROLE_NAME_CONFLICT, None)
+        else:
+            state[slug] = (DEFAULT_ROLE_MISSING, None)
+    return state
+
+
+def plan_default_job_roles(company):
+    """What ``ensure_default_job_roles`` would do, as {slug: state}. Reads only, locks nothing."""
+    return {slug: s for slug, (s, _) in _default_role_state(getattr(company, "pk", company)).items()}
+
+
+@retry_on_deadlock
+def ensure_default_job_roles(company):
+    """
+    Create the default job roles the company is missing. Returns {slug: state}, in
+    ``JobRole.DEFAULT_ROLES`` order, where a role made by this call is ``created``.
+
+    Idempotent. Locks the company row FIRST (FOR NO KEY UPDATE, as the job-role and access
+    services do), so two callers for one company run one after the other and the second finds
+    everything present. A writer that takes no company lock (the Django admin's job-role form)
+    can still insert the same slug or name meanwhile: the insert skips conflicting rows
+    (ON CONFLICT DO NOTHING on either unique constraint, no error, no savepoint needed) and
+    the re-read reports the role by what is actually stored. Runs inside the caller's
+    transaction when there is one (provisioning, the Django admin), else in its own, retried
+    as a whole if PostgreSQL picks it as a deadlock victim.
+    """
+    company_id = getattr(company, "pk", company)
+    # No savepoint: nothing here recovers from an error, so any failure rolls back the caller's
+    # whole transaction (a half-provisioned company must not survive).
+    with transaction.atomic(savepoint=False):
+        Company.objects.select_for_update(no_key=True).get(pk=company_id)
+        before = _default_role_state(company_id)
+        new = {
+            slug: JobRole(company_id=company_id, slug=slug, name=name)
+            for slug, name in JobRole.DEFAULT_ROLES
+            if before[slug][0] == DEFAULT_ROLE_MISSING
+        }
+        if not new:
+            return {slug: s for slug, (s, _) in before.items()}
+        JobRole.objects.bulk_create(new.values(), ignore_conflicts=True)
+        after = _default_role_state(company_id)
+        return {
+            slug: DEFAULT_ROLE_CREATED if slug in new and pk == new[slug].pk else s
+            for slug, (s, pk) in after.items()
+        }
 
 
 # --- the signed-in person's own profile and workspaces (Stage 10, step 5) ------------------------

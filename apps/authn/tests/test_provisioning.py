@@ -146,3 +146,54 @@ def test_the_command_refuses_an_inactive_owner(owner):
     with pytest.raises(CommandError):
         run("--owner-email", "owner@example.com", "--name", "Acme", "--apply")
     assert counts() == (0, 0, 0)
+
+
+# --- the default job roles (Stage 11.0, F1) -----------------------------------------------------
+
+
+def test_a_provisioned_company_starts_with_the_seven_default_roles_held_by_nobody(owner):
+    from apps.accounts.models import JobRole, MembershipJobRole
+
+    workspace = provision_workspace(owner, "Acme")
+    assert sorted(JobRole.objects.filter(company=workspace.company).values_list("slug", "name", "is_active")) == sorted(
+        (slug, name, True) for slug, name in JobRole.DEFAULT_ROLES
+    )
+    assert MembershipJobRole.objects.count() == 0  # not even the owner
+    assert history(workspace.membership) == ["created", "access_level", "status"]  # access untouched
+
+
+def test_every_provisioned_company_gets_its_own_set(owner):
+    from apps.accounts.models import JobRole
+
+    first, second = provision_workspace(owner, "Acme"), provision_workspace(owner, "Acme")
+    assert JobRole.objects.filter(company=first.company).count() == 7
+    assert JobRole.objects.filter(company=second.company).count() == 7
+
+
+def test_the_operator_command_seeds_the_roles_too(owner):
+    from apps.accounts.models import JobRole
+
+    run("--owner-email", "owner@example.com", "--name", "Acme", "--apply")
+    assert JobRole.objects.filter(company=Company.objects.get()).count() == 7
+
+
+@pytest.mark.parametrize("failing", ["change_access_level", "set_membership_status", "ensure_default_job_roles"])
+def test_a_failure_leaves_no_roles_behind_either(owner, monkeypatch, failing):
+    from apps.accounts.models import JobRole
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("step failed")
+
+    monkeypatch.setattr(provisioning, failing, boom)
+    with pytest.raises(RuntimeError):
+        provision_workspace(owner, "Acme")
+    assert counts() == (0, 0, 0) and JobRole.objects.count() == 0
+
+
+def test_a_refused_owner_leaves_no_roles(owner):
+    from apps.accounts.models import JobRole
+
+    User.objects.filter(pk=owner.pk).update(is_active=False)
+    with pytest.raises(ProvisioningError):
+        provision_workspace(owner, "Acme")
+    assert JobRole.objects.count() == 0

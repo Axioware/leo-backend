@@ -463,8 +463,10 @@ def test_creation_is_throttled_per_account_and_reading_is_not(enabled, me):
 def test_query_count(enabled, me, django_assert_max_num_queries):
     # A fixed cost (sign-in lookup, user lock, count, company with savepoint, membership, three access
     # service changes with their audit rows, the list-shaped answer); measured, so growth is noticed.
+    # 39 until Stage 11.0; +4 for the default job roles (company lock, read of the existing roles,
+    # one bulk insert of the seven, the re-read that reports what was stored).
     client = jwt_client(me)
-    with django_assert_max_num_queries(39):
+    with django_assert_max_num_queries(43):
         assert create(client, {"name": "Mine"}).status_code == 201
 
 
