@@ -369,3 +369,65 @@ def test_the_change_log_is_append_only_for_the_orm(people):
                  lambda: TeamChangeLog.objects.update(new_value="x")):
         with pytest.raises(AppendOnlyViolation):
             call()
+
+
+# --- switched-off accounts (Stage 11.0, F3) -------------------------------------------------------
+#
+# An account switched off (User.is_active false) keeps its ACTIVE membership row, but it is
+# not someone anybody works with: it is not listed as unassigned and cannot be put on a team.
+
+
+def switch_off(people, who):
+    User.objects.filter(pk=people[who].user_id).update(is_active=False)
+
+
+def test_a_switched_off_account_is_not_listed_as_unassigned(people):
+    switch_off(people, "manager")
+    unassigned = services.list_unassigned_members(api(people, "admin"), people["c1"])
+    assert {m.pk for m in unassigned} == {people[n].pk for n in ("admin", "admin2", "grantee", "user", "ro")}
+
+
+def test_switching_the_account_back_on_lists_it_again(people):
+    switch_off(people, "manager")
+    User.objects.filter(pk=people["manager"].user_id).update(is_active=True)
+    unassigned = services.list_unassigned_members(api(people, "admin"), people["c1"])
+    assert people["manager"].pk in {m.pk for m in unassigned}
+
+
+def test_a_team_cannot_be_created_with_a_switched_off_account(people):
+    switch_off(people, "user")
+    for members in ([people["user"]], [people["ro"], people["user"]]):
+        call = lambda: services.create_team(api(people, "admin"), people["c1"], "Pod A", members)
+        assert refused(call) == "member_not_active"
+    assert nothing_written()
+
+
+def test_a_switched_off_account_cannot_be_added(people):
+    team = team_of(people, "ro")
+    switch_off(people, "user")
+    call = lambda: services.add_member(api(people, "admin"), team, people["user"])
+    assert refused(call) == "member_not_active"
+    assert members_of(team) == {people["ro"].pk}
+    assert log_kinds(team.pk) == ["created", "member_added"]
+
+
+def test_the_system_actor_cannot_add_one_either(people):
+    team = team_of(people, "ro")
+    switch_off(people, "user")
+    assert refused(lambda: services.add_member(SYSTEM, team, people["user"])) == "member_not_active"
+
+
+def test_another_companys_switched_off_account_still_looks_absent(people):
+    switch_off(people, "other")
+    call = lambda: services.create_team(api(people, "admin"), people["c1"], "Pod A", [people["other"]])
+    assert refused(call) == "member_not_found"
+
+
+def test_a_member_switched_off_after_joining_keeps_the_link_and_can_be_taken_off(people):
+    """Unchanged behaviour: deactivation does not touch team links; removal still works."""
+    team = team_of(people, "ro", "user")
+    switch_off(people, "user")
+    listed = services.list_team_members(api(people, "admin"), team)
+    assert {link.membership_id for link in listed} == {people["ro"].pk, people["user"].pk}
+    services.remove_member(api(people, "admin"), team, people["user"])
+    assert members_of(team) == {people["ro"].pk}

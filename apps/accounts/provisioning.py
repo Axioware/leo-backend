@@ -7,6 +7,8 @@ owner's ACTIVE ADMIN membership. The membership is built exactly as every other
 membership is: created pending with the defaults, its starting level recorded with
 ``record_membership_created``, raised with ``change_access_level`` and activated with
 ``set_membership_status``, all as the system actor through ``apps.access.services``.
+The company also starts with ``JobRole.DEFAULT_ROLES`` (Stage 11.0, through
+``apps.accounts.services.ensure_default_job_roles``), assigned to nobody, the owner included.
 Nothing here writes ``status`` or ``access_level`` itself, so the audit log shows the
 usual ``created``, ``access_level`` and ``status`` entries.
 
@@ -49,6 +51,7 @@ from apps.access.services import (
 from apps.common.retry import retry_on_deadlock
 
 from .models import Company, CompanyMembership, User
+from .services import ensure_default_job_roles
 from .validators import has_forbidden_characters, validate_iana_timezone
 
 SYSTEM = Actor.system()
@@ -128,6 +131,7 @@ def provision_workspace(owner, name, timezone="UTC", *, created_by=None):
         if not type(owner).objects.filter(pk=owner.pk, is_active=True).exists():
             raise ProvisioningError("owner_inactive", "The workspace owner is not an active account.")
         company = _create_company(name, timezone, created_by)
+        ensure_default_job_roles(company)  # the seven defaults; assigned to nobody
         membership = CompanyMembership(company=company, user=owner)  # pending, User (defaults)
         membership.save()
         record_membership_created(SYSTEM, membership)

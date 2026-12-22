@@ -92,7 +92,10 @@ def test_the_teams_migration_reverses_and_reapplies(transactional_db):
     try:
         guarded_migrate("teams", "zero")
         assert table_names() == others
-        assert [f[0] for f in fingerprint()["functions"]] == ["access_accesschangelog_append_only"]
+        assert [f[0] for f in fingerprint()["functions"]] == [
+            "access_accesschangelog_append_only",
+            "accounts_membershipjobrolechangelog_append_only",  # Stage 11.1, not a Teams table
+        ]
     finally:
         guarded_migrate("teams")
     assert fingerprint() == baseline and pending_forward() == []

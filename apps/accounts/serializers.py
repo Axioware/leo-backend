@@ -56,3 +56,28 @@ class MemberBasicSerializer(serializers.Serializer):
     last_name = serializers.CharField(source="user.last_name", read_only=True)
     full_name = serializers.CharField(source="user.get_full_name", read_only=True)
     job_roles = JobRoleBriefSerializer(source="active_job_roles", many=True, read_only=True)
+
+
+# --- job roles API (Stage 11.1) -------------------------------------------------------------------
+
+
+class JobRoleSerializer(serializers.Serializer):
+    """One of the company's job roles (GET /api/v1/companies/{id}/job-roles/)."""
+
+    id = serializers.UUIDField(read_only=True)
+    name = serializers.CharField(read_only=True)
+    slug = serializers.CharField(read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+
+
+class JobRoleAssignSerializer(serializers.Serializer):
+    """Body of POST .../members/{membership_id}/job-roles/: one job role of this company."""
+
+    job_role_id = serializers.UUIDField()
+
+
+class MemberJobRolesSerializer(serializers.Serializer):
+    """A member's ACTIVE job roles after a change. Needs ``active_job_roles`` on the instance."""
+
+    id = serializers.UUIDField(read_only=True)
+    job_roles = JobRoleBriefSerializer(source="active_job_roles", many=True, read_only=True)

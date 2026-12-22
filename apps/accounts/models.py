@@ -581,3 +581,110 @@ class MembershipJobRole(models.Model):
                 {self},
             )
         return super().delete(*args, **kwargs)
+
+
+def _append_only(name):
+    # Imported here: apps.access.models imports this module.
+    from apps.access.models import AppendOnlyViolation
+
+    return AppendOnlyViolation(f"{name} is append-only.")
+
+
+class MembershipJobRoleChangeLogQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise _append_only("MembershipJobRoleChangeLog")
+
+    def bulk_update(self, *args, **kwargs):
+        raise _append_only("MembershipJobRoleChangeLog")
+
+    def delete(self):
+        raise _append_only("MembershipJobRoleChangeLog")
+
+    delete.queryset_only = True
+
+
+class MembershipJobRoleChangeLog(models.Model):
+    """
+    Who gave or took a job role from a member, and when (Stage 11.1). Append-only, with the
+    identity rules of AccessChangeLog and TeamChangeLog (ORM guard here, PostgreSQL trigger in
+    the migration). Audit only: job roles grant nothing, so nothing here affects access.
+
+    Coverage: written by ``apps.accounts.services.assign_member_job_role`` /
+    ``unassign_member_job_role`` (the company API) only. The Django admin membership form and
+    invitation acceptance still call ``assign_job_role`` / ``unassign_job_role`` directly and are
+    NOT recorded yet.
+
+    ``source`` values mirror ``apps.access.actors`` (a test asserts it); they are literals here
+    because apps.access imports this module.
+    """
+
+    class Kind(models.TextChoices):
+        ASSIGNED = "assigned", "Job role assigned"
+        UNASSIGNED = "unassigned", "Job role unassigned"
+
+    class Source(models.TextChoices):
+        API = "api", "API"
+        DJANGO_ADMIN = "django_admin", "Django admin"
+        SYSTEM = "system", "System"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="+", db_index=False)
+    target = models.ForeignKey(
+        CompanyMembership, on_delete=models.PROTECT, related_name="job_role_log_entries", db_index=False,
+    )
+    job_role = models.ForeignKey(JobRole, on_delete=models.PROTECT, related_name="+", db_index=False)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    actor = models.ForeignKey(
+        CompanyMembership, on_delete=models.PROTECT, related_name="+",
+        null=True, blank=True, db_index=False,
+    )
+    operator = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="+", null=True, blank=True, db_index=False,
+    )
+    source = models.CharField(max_length=20, choices=Source.choices)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = MembershipJobRoleChangeLogQuerySet.as_manager()
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(kind__in=["assigned", "unassigned"]),
+                name="accounts_jobrole_log_kind_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(source__in=["api", "django_admin", "system"]),
+                name="accounts_jobrole_log_source_valid",
+            ),
+            # Exactly one identity per human action (as AccessChangeLog).
+            models.CheckConstraint(
+                condition=(
+                    models.Q(source="api", actor__isnull=False, operator__isnull=True)
+                    | models.Q(source="django_admin", actor__isnull=False, operator__isnull=True)
+                    | models.Q(source="django_admin", actor__isnull=True, operator__isnull=False)
+                    | models.Q(source="system", actor__isnull=True, operator__isnull=True)
+                ),
+                name="accounts_jobrole_log_identity_valid",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "created_at"], name="accounts_jrlog_company_idx"),
+            models.Index(fields=["target", "created_at"], name="accounts_jrlog_target_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.kind} {self.job_role_id} on {self.target_id}"
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise _append_only("MembershipJobRoleChangeLog")
+        if self.company_id is None and self.target_id is not None:
+            self.company_id = self.target.company_id
+        for name in ("target", "actor", "job_role"):
+            if getattr(self, f"{name}_id") is not None and getattr(self, name).company_id != self.company_id:
+                raise ValidationError(f"{name} belongs to a different company.", code="cross_company")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise _append_only("MembershipJobRoleChangeLog")

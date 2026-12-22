@@ -178,3 +178,27 @@ def test_listing_does_not_query_per_team(people, django_assert_max_num_queries):
     client = as_(people, "admin")
     with django_assert_max_num_queries(7):
         assert client.get(url("team-list", people["c1"])).json()["count"] == 5
+
+
+# --- switched-off accounts (Stage 11.0, F3) -------------------------------------------------------
+
+
+def test_switched_off_accounts_over_the_api(people):
+    from apps.accounts.models import User
+
+    client, c1 = as_(people, "admin"), people["c1"]
+    team = team_of(people, "ro")
+    User.objects.filter(pk=people["user"].user_id).update(is_active=False)
+
+    unassigned = client.get(url("team-unassigned-members", c1)).json()
+    ids = {m["id"] for m in unassigned["results"]}
+    assert str(people["user"].pk) not in ids and str(people["admin2"].pk) in ids
+    assert unassigned["count"] == len(ids)
+
+    r = client.post(url("team-list", c1), {"name": "Pod B", "member_ids": [str(people["user"].pk)]}, format="json")
+    assert (r.status_code, r.json()["code"]) == (400, "member_not_active")
+    assert Team.objects.count() == 1
+
+    r = client.post(url("team-members", c1, team_id=team.pk), {"membership_id": str(people["user"].pk)}, format="json")
+    assert (r.status_code, r.json()["code"]) == (400, "member_not_active")
+    assert members_of(team) == {people["ro"].pk}

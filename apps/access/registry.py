@@ -148,11 +148,12 @@ _CATALOG = (
     # Everybody's
     _bool("billing.view", "billing", VIEW, "View billing", user=True, ro=True, read_only_safe=True),
     _bool("support.use", "support", USE, "Support", user=True, ro=True, read_only_safe=True),
-    # Team tabs
-    _bool("team.invites", "team", MANAGE, "Team: Invites"),
+    # Team tabs. LEO: only an Admin grants any Team page (admin_grant_only), whatever a
+    # manager holds; who may open the Team page itself is a separate, open question.
+    _bool("team.invites", "team", MANAGE, "Team: Invites", admin_grant_only=True),
     _bool("team.teams", "team", MANAGE, "Team: Teams", admin_grant_only=True),
-    _bool("team.lead_distribution", "team", MANAGE, "Team: Lead distribution"),
-    _bool("team.default_seats", "team", MANAGE, "Team: Default seats"),
+    _bool("team.lead_distribution", "team", MANAGE, "Team: Lead distribution", admin_grant_only=True),
+    _bool("team.default_seats", "team", MANAGE, "Team: Default seats", admin_grant_only=True),
     _bool("team.manage_access", "team", MANAGE, "Manage other members' access",
           description="[P] derived from 'admins and managers set access for others'."),
     _bool("team.manage_availability", "team", MANAGE, "Manage other members' availability",

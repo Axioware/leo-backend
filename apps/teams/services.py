@@ -119,12 +119,19 @@ def _clean_name(name):
 def _active_members(ctx, ids):
     """
     The memberships for ``ids``. An id from another company is answered exactly
-    like an id that does not exist.
+    like an id that does not exist. A pending or removed membership, or one whose
+    account is switched off (``User.is_active`` false), is refused as not active.
+
+    The account is read, not locked: an account switched off right after this check
+    ends up exactly as one switched off after joining the team (deactivation keeps
+    team links; leaving the company drops them).
     """
-    found = list(CompanyMembership.objects.filter(company_id=ctx.company_id, pk__in=ids))
+    found = list(
+        CompanyMembership.objects.filter(company_id=ctx.company_id, pk__in=ids).select_related("user")
+    )
     if len(found) != len(ids):
         raise AccessValidationError("member_not_found", "No such member.")
-    if any(m.status != ACTIVE for m in found):
+    if any(m.status != ACTIVE or not m.user.is_active for m in found):
         raise AccessValidationError("member_not_active", "Only active members can be added.")
     return found
 
@@ -234,12 +241,12 @@ def list_team_members(actor, team):
 
 
 def list_unassigned_members(actor, company):
-    """Active members of the company who are on no team."""
+    """Active members (active membership AND active account) of the company who are on no team."""
     company_id = _pk(company)
     _authorize(actor, company_id)
     return (
         CompanyMembership.objects.filter(
-            company_id=company_id, status=ACTIVE, team_links__isnull=True
+            company_id=company_id, status=ACTIVE, user__is_active=True, team_links__isnull=True
         )
         .select_related("user")
         .order_by(*(f"user__{f}" for f in MEMBER_ORDER[:-1]), "pk")
