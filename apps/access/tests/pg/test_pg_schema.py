@@ -27,6 +27,10 @@ RAW_FOREIGN_KEYS = {
     # Stage 11.1: the job-role change log
     "accounts_jrlog_company_target_fk", "accounts_jrlog_company_actor_fk",
     "accounts_jrlog_company_job_role_fk",
+    # Stage 11.4: availability
+    "availability_ma_company_membership_fk", "availability_wh_company_membership_fk",
+    "availability_to_company_membership_fk", "availability_log_company_target_fk",
+    "availability_log_company_actor_fk", "availability_log_company_time_off_fk",
 }
 EXPECTED_CHECKS = {
     "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",
@@ -35,12 +39,24 @@ EXPECTED_CHECKS = {
     "access_membershippermission_deny_no_value", "access_changelog_kind_valid",
     "access_changelog_source_valid", "access_changelog_permission_matches_kind",
     "access_changelog_identity_valid",
+    # Stage 11.4: availability
+    "availability_ma_timezone_trimmed", "availability_wh_weekday_valid",
+    "availability_wh_enabled_needs_times", "availability_wh_start_before_end",
+    "availability_to_dates_ordered", "availability_to_effect_valid",
+    "availability_to_cancelled_after_created", "availability_log_kind_valid",
+    "availability_log_source_valid", "availability_log_identity_valid",
+    "availability_log_time_off_matches_kind",
 }
 EXPECTED_UNIQUE = {
     "accounts_membership_company_id_unique", "accounts_jobrole_company_id_unique",
     "access_membershippermission_unique",
+    "availability_wh_membership_weekday_unique", "availability_to_company_id_unique",  # Stage 11.4
 }
-EXPECTED_INDEXES = {"access_mp_company_perm_idx", "access_log_company_time_idx", "access_log_target_time_idx"}
+EXPECTED_INDEXES = {
+    "access_mp_company_perm_idx", "access_log_company_time_idx", "access_log_target_time_idx",
+    # Stage 11.4: availability
+    "avail_to_member_start_idx", "avail_to_active_idx", "avail_log_company_idx", "avail_log_target_idx",
+}
 
 
 def state_models():
@@ -52,7 +68,8 @@ def state_models():
 
 
 def pg_type(db_type):
-    return re.sub(r"^varchar", "character varying", db_type)
+    db_type = re.sub(r"^varchar", "character varying", db_type)
+    return re.sub(r"^time$", "time without time zone", db_type)  # Stage 11.4: first TimeField
 
 
 def test_the_tables_are_exactly_those_of_the_migration_state():
@@ -208,9 +225,10 @@ def test_only_the_expected_trigger_and_function_exist():
     assert sorted(triggers) == [
         ("access_accesschangelog", "access_accesschangelog_append_only_trg"),
         ("accounts_membershipjobrolechangelog", "accounts_membershipjobrolechangelog_append_only_trg"),
+        ("availability_availabilitychangelog", "availability_availabilitychangelog_append_only_trg"),
         ("teams_teamchangelog", "teams_teamchangelog_append_only_trg"),
     ]
     assert sorted(functions) == [
         ("access_accesschangelog_append_only",), ("accounts_membershipjobrolechangelog_append_only",),
-        ("teams_teamchangelog_append_only",),
+        ("availability_availabilitychangelog_append_only",), ("teams_teamchangelog_append_only",),
     ]

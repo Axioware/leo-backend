@@ -47,6 +47,13 @@ TEAM_TABLES = {"teams_team", "teams_teammembership", "teams_teamchangelog"}
 # invitations depends on accounts.0003 as well, so reversing that reverses it too.
 INVITATION_TABLES = {"invitations_invitation", "invitations_invitationjobrole"}
 TEAM_FUNCTION = "teams_teamchangelog_append_only"
+# availability depends on accounts.0003 as well (Stage 11.4), so reversing that reverses it too.
+AVAILABILITY_TABLES = {
+    "availability_memberavailability", "availability_memberworkinghours",
+    "availability_membertimeoff", "availability_availabilitychangelog",
+}
+AVAILABILITY_LOG = "availability_availabilitychangelog"
+AVAILABILITY_FUNCTION = "availability_availabilitychangelog_append_only"
 MEMBERSHIP = "accounts_companymembership"
 USER = "accounts_user"
 NO_VERIFIED = {USER: ["email_verified_at", "credentials_version"]}  # accounts.0004/0005 add them; reversing drops them
@@ -100,9 +107,9 @@ def test_rollback_and_reapply_access_0001(seeded):
         assert "Unapplying access.0001_initial" in output
         assert table_names() == sorted(unrelated)  # exactly the three tables are gone
         reduced = fingerprint()
-        # Only the append-only triggers of other apps (job-role log, teams) are left.
-        assert [f[0] for f in reduced["functions"]] == [JOB_ROLE_LOG_FUNCTION, TEAM_FUNCTION]
-        assert [t[0] for t in reduced["triggers"]] == [JOB_ROLE_LOG, "teams_teamchangelog"]
+        # Only the append-only triggers of other apps (job-role log, availability, teams) are left.
+        assert [f[0] for f in reduced["functions"]] == [JOB_ROLE_LOG_FUNCTION, AVAILABILITY_FUNCTION, TEAM_FUNCTION]
+        assert [t[0] for t in reduced["triggers"]] == [JOB_ROLE_LOG, AVAILABILITY_LOG, "teams_teamchangelog"]
         assert shape(reduced) == shape(fingerprint(exclude_tables=ACCESS_TABLES))
         assert shape(reduced) == {
             k: [i for i in baseline[k] if i[0] not in ACCESS_TABLES] for k in SHAPE
@@ -125,9 +132,9 @@ def test_rollback_and_reapply_access_0001(seeded):
 def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert not connection.in_atomic_block
     baseline = fingerprint()
-    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES | {JOB_ROLE_LOG}
+    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES | {JOB_ROLE_LOG} | AVAILABILITY_TABLES
     unrelated = [t for t in table_names() if t not in gone and t not in (MEMBERSHIP, USER, COMPANY)]
-    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}', '{ACCOUNTS_7}')))"}
+    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations', 'availability') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}', '{ACCOUNTS_7}')))"}
     records = data_snapshot(unrelated, where=where)
     companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
     memberships = data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]})
@@ -137,7 +144,7 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
 
     assert planned(("accounts", ACCOUNTS_2)) == [
         ("teams.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),
-        (f"accounts.{ACCOUNTS_7}", True), (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
+        ("availability.0001_initial", True), (f"accounts.{ACCOUNTS_7}", True), (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
         (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
     ]
     try:
@@ -172,6 +179,7 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
         assert data_snapshot(unrelated, where=where) == records
         assert data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]}) == memberships
         assert applied("accounts") == ["0001_initial", ACCOUNTS_2] and applied("access") == []
+        assert applied("availability") == []
     finally:
         output = guarded_migrate()
 
