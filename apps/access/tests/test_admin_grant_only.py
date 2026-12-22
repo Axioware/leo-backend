@@ -5,6 +5,9 @@ team.teams: a non-Admin manager cannot grant them even while holding them; denyi
 and clearing stay allowed; operator and system actors are the trusted exception; job
 roles change nothing. The Stage 8.1 activation replay applies the same rule.
 
+Stage 11.4 (Decision 4) gives team.manage_availability the same flag, so every test below runs for
+it too. The flag restricts who may GRANT it; a User who holds it still holds it.
+
 ``svc["manager"]`` is a User holding team.manage_access.
 """
 
@@ -32,7 +35,9 @@ pytestmark = pytest.mark.django_db
 SYSTEM = Actor.system()
 TEAM_TABS = ("team.invites", "team.lead_distribution", "team.default_seats")
 ALL_TEAM_TABS = ("team.teams", *TEAM_TABS)
-codes = pytest.mark.parametrize("code", TEAM_TABS)
+AVAILABILITY = "team.manage_availability"  # Stage 11.4 Decision 4
+ALL_ADMIN_GRANT_ONLY = (*ALL_TEAM_TABS, AVAILABILITY)
+codes = pytest.mark.parametrize("code", (*TEAM_TABS, AVAILABILITY))
 
 
 def grant(code):
@@ -67,8 +72,8 @@ def refused(call, error):
 
 @pytest.fixture
 def holding(svc):
-    """The manager holds all four Team tabs (granted by the system), so no ceiling is in the way."""
-    for code in ALL_TEAM_TABS:
+    """The manager holds every admin-grant-only code (granted by the system), so no ceiling is in the way."""
+    for code in ALL_ADMIN_GRANT_ONLY:
         set_permission_override(SYSTEM, svc["manager"], grant(code))
     return svc
 
@@ -76,9 +81,24 @@ def holding(svc):
 # --- the registry --------------------------------------------------------------------------------
 
 
-def test_all_four_team_tabs_are_admin_grant_only_and_nothing_else_is():
+def test_the_four_team_tabs_and_manage_availability_are_admin_grant_only_and_nothing_else_is():
     flagged = {d.code for d in registry.all_definitions() if d.admin_grant_only}
-    assert flagged == set(ALL_TEAM_TABS)
+    assert flagged == set(ALL_ADMIN_GRANT_ONLY)
+
+
+def test_manage_availability_is_admin_grant_only_not_admin_only():
+    """Decision 4 restricts granting only: a User may still hold it, Read Only may not."""
+    d = registry.get_definition(AVAILABILITY)
+    assert d.admin_grant_only and not d.admin_only and not d.read_only_safe
+    assert (d.admin, d.user, d.read_only) == (True, False, False)
+
+
+def test_a_user_granted_manage_availability_by_an_admin_holds_and_keeps_it(svc):
+    set_permission_override(Actor.api(svc["admin"]), svc["manager"], grant(AVAILABILITY))
+    assert holds(svc["manager"], AVAILABILITY)
+    # Unrelated changes by others leave it in force.
+    set_permission_override(Actor.api(svc["admin"]), svc["manager"], grant("leads.delete"))
+    assert holds(svc["manager"], AVAILABILITY)
 
 
 @codes

@@ -58,6 +58,7 @@ EXPECTED_READ_ONLY_SAFE = {
 EXPECTED_ADMIN_ONLY = {"contract_templates.switch"}
 EXPECTED_ADMIN_GRANT_ONLY = {
     "team.invites", "team.teams", "team.lead_distribution", "team.default_seats",
+    "team.manage_availability",  # Stage 11.4 Decision 4
 }
 EXPECTED_PROVISIONAL = {
     "pipeline_sales.view", "pipeline_operations.view", "seller_contacts.view",

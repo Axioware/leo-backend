@@ -197,6 +197,12 @@ SPECTACULAR_SETTINGS = {
     "DESCRIPTION": "Backend API for the LEO CRM clone.",
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
+    # Stage 11.4: two choice sets share the field name "effect". Name both, so the permission
+    # overrides' enum keeps the name it had (EffectEnum) and time off's gets its own.
+    "ENUM_NAME_OVERRIDES": {
+        "EffectEnum": ["grant", "deny"],
+        "TimeOffEffectEnum": "apps.availability.constants.TIME_OFF_EFFECTS",
+    },
 }
 
 # --- CORS / CSRF ---------------------------------------------------------------------

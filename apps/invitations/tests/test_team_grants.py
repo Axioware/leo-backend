@@ -3,23 +3,42 @@ Stage 11.0, F2 through invitations: the invitation rehearses its permissions as 
 through the access services, so a non-Admin inviter cannot put a grant of any Team tab in
 an invitation (create or resend), even while holding it. An Admin can.
 
+Stage 11.4 (Decision 4): team.manage_availability carries the same flag and is covered here too,
+including acceptance of an invitation whose stored grant its non-Admin inviter can no longer give
+and Stage 11.3 takeover by the removing Admin.
+
 ``ivt["mgr"]`` is a User holding team.invites, team.manage_access and leads.delete.
 """
 
 import pytest
 
+from contextlib import contextmanager
+
+from apps.access import services as access_services
 from apps.access.actors import Actor
-from apps.access.exceptions import AccessDenied
+from apps.access.exceptions import AccessDenied, AccessValidationError
 from apps.access.services import OverrideSpec, set_permission_override
+from apps.accounts.models import CompanyMembership, User
 from apps.invitations import services
 from apps.invitations.models import Invitation
+from apps.members import removal
 
-from .helpers import api, invite, refused
+from .helpers import api, emailed, invite, refused
 
 pytestmark = pytest.mark.django_db
 
 SYSTEM = Actor.system()
-codes = pytest.mark.parametrize("code", ["team.invites", "team.lead_distribution", "team.default_seats"])
+CODES = ["team.invites", "team.lead_distribution", "team.default_seats", "team.manage_availability"]
+codes = pytest.mark.parametrize("code", CODES)
+PASSWORD = "Sufficiently-long-9x"
+
+
+@contextmanager
+def old_rules(monkeypatch):
+    """Skip the admin-grant-only check while inviting: an invitation stored before the flag."""
+    with monkeypatch.context() as m:
+        m.setattr(access_services, "_assert_no_admin_only_grant", lambda *args, **kwargs: None)
+        yield
 
 
 def spec(code, effect="grant"):
@@ -28,7 +47,7 @@ def spec(code, effect="grant"):
 
 @pytest.fixture
 def holding(ivt):
-    for code in ("team.lead_distribution", "team.default_seats"):  # team.invites: already held
+    for code in ("team.lead_distribution", "team.default_seats", "team.manage_availability"):  # team.invites: already held
         set_permission_override(SYSTEM, ivt["mgr"], OverrideSpec(code, "grant"))
     return ivt
 
@@ -64,3 +83,32 @@ def test_a_manager_cannot_take_over_an_admins_invitation_with_the_grant(holding,
     ).get() == before
     # An Admin can.
     assert services.resend_invitation(api(holding, "admin"), holding["c1"].pk, result.invitation.pk)
+
+
+@codes
+def test_an_invitation_a_manager_stored_before_the_flag_cannot_be_accepted(holding, monkeypatch, code):
+    with old_rules(monkeypatch):
+        result = invite(holding, "mgr", permissions=[spec(code)])
+    before = (User.objects.count(), CompanyMembership.objects.count())
+    call = lambda: services.accept_invitation(emailed(result), password=PASSWORD)
+    assert refused(call, AccessValidationError) == "inviter_not_authorized"
+    assert (User.objects.count(), CompanyMembership.objects.count()) == before
+    assert Invitation.objects.get(pk=result.invitation.pk).state == "pending"
+
+
+@codes
+def test_the_removing_admin_takes_over_such_an_invitation_and_it_then_applies(holding, monkeypatch, code):
+    """Stage 11.3 takeover resends as the removing Admin, who may grant it."""
+    with old_rules(monkeypatch):
+        result = invite(holding, "mgr", permissions=[spec(code)])
+    target = CompanyMembership.objects.get(pk=holding["mgr"].pk)
+    version = removal.removal_version(target, removal.holdings(target))
+    outcome = removal.remove_member(
+        api(holding, "admin"), holding["c1"].pk, target.pk,
+        expected_version=version, sent_invitations="take_over",
+    )
+    assert list(outcome.invitations_taken_over) == [result.invitation.pk]
+    taken = Invitation.objects.get(pk=result.invitation.pk)
+    assert taken.invited_by_id == holding["admin"].pk and taken.permissions == [spec(code)]
+    member = services.accept_invitation(emailed(taken), password=PASSWORD)
+    assert member.status == "active"

@@ -13,9 +13,9 @@ from the membership and refuses a mismatch before the database sees it.
 Records are kept when a member is removed (Stage 11.3 neither reads nor writes them).
 ``AvailabilityChangeLog`` is append-only (ORM guards here, a PostgreSQL trigger in the migration).
 
-Phase 1 has no write services: every change will go through the Phase 2/3 services, which lock
-the company row first, check suspension, re-check actor and target under the lock, and write one
-log row per real change.
+Every change goes through the write services (``write_services`` for settings and "Go
+unavailable", ``time_off`` for time off), which lock the company row first, check suspension,
+re-check actor and target under the lock, and write one log row per real change.
 """
 
 from django.core.exceptions import ValidationError
@@ -179,7 +179,8 @@ class AvailabilityChangeLog(UUIDModel):
     """
     Who changed a member's availability or time off, and when. Append-only, with the identity
     rules of AccessChangeLog, TeamChangeLog and MembershipJobRoleChangeLog. ``old_value`` and
-    ``new_value`` are small JSON snapshots of what changed. Phase 1 writes no rows.
+    ``new_value`` are small JSON snapshots of what changed. Written only by ``write_services`` and
+    ``time_off``, one row per real change, in the change's transaction.
     """
 
     class Kind(models.TextChoices):

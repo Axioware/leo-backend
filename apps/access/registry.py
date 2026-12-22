@@ -156,8 +156,11 @@ _CATALOG = (
     _bool("team.default_seats", "team", MANAGE, "Team: Default seats", admin_grant_only=True),
     _bool("team.manage_access", "team", MANAGE, "Manage other members' access",
           description="[P] derived from 'admins and managers set access for others'."),
+    # Stage 11.4 (Decision 4): only an Admin grants it. That restricts who may GRANT it, not who
+    # may hold it: a User an Admin granted it to uses it like any other permission.
     _bool("team.manage_availability", "team", MANAGE, "Manage other members' availability",
-          description="[P] derived from 'admins and managers can change availability'."),
+          description="[P] derived from 'admins and managers can change availability'.",
+          admin_grant_only=True),
     # AI and automations
     _bool("ai.bot", "ai", MANAGE, "AI: Bot"),
     _bool("ai.notes", "ai", MANAGE, "AI: Notes"),

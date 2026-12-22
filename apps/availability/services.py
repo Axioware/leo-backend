@@ -1,5 +1,5 @@
 """
-Stage 11.4 Phase 1: read services for member availability. Nothing here writes or locks.
+Stage 11.4: read services for member availability (Phase 1). Nothing here writes or locks.
 
   effective_timezone(membership, availability=None)  -> (name, source)
   get_settings(membership)                           -> AvailabilitySettings
@@ -17,10 +17,10 @@ company's time zone changes which UTC instants an existing entry covers. Working
 wall-clock time in that zone (start included, end excluded). Only instants are converted to
 local time, never the reverse, so daylight-saving gaps and repeated hours cannot be ambiguous.
 
-The write services (Phase 2 and 3) are not here yet. They must lock the company row first, refuse
-a suspended company, re-check actor and target under the lock, and write one
-AvailabilityChangeLog row per real change, inside ``transaction.atomic()`` with
-``@retry_on_deadlock``.
+The write services live elsewhere: ``write_services`` (settings, working hours, time zone, "Go
+unavailable") and ``time_off`` (time off). They lock the company row first, refuse a suspended
+company, re-check actor and target under the lock, and write one AvailabilityChangeLog row per
+real change, inside ``transaction.atomic()`` with ``@retry_on_deadlock``.
 """
 
 from dataclasses import dataclass

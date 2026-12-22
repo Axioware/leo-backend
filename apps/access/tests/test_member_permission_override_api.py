@@ -221,6 +221,14 @@ def test_admin_grant_only_permissions_are_an_admins_to_grant(svc):
     assert put(svc, "manager", "user", "team.invites", "deny").status_code == 200  # lowering is free
 
 
+def test_manage_availability_is_an_admins_to_grant(svc):
+    """Stage 11.4 Decision 4."""
+    set_permission_override(SYSTEM, svc["manager"], OverrideSpec("team.manage_availability", "grant"))
+    assert outcome(put(svc, "manager", "user", "team.manage_availability")) == (403, "only_admin_grants")
+    assert put(svc, "admin", "user", "team.manage_availability").status_code == 200
+    assert put(svc, "manager", "user", "team.manage_availability", "deny").status_code == 200
+
+
 def test_admin_only_permissions_cannot_be_granted_to_anyone_but_admins(svc):
     assert outcome(put(svc, "admin", "user", "contract_templates.switch")) == (400, "permission_admin_only")
 

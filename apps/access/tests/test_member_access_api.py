@@ -80,6 +80,9 @@ def test_catalog_entries_carry_kind_choices_defaults_and_flags(svc):
     assert teams["defaults"] == {"admin": True, "user": False, "read_only": False}
     assert teams["admin_grant_only"] is True
     assert by_code["team.invites"]["admin_grant_only"] is True  # Stage 11.0
+    availability = by_code["team.manage_availability"]  # Stage 11.4 Decision 4
+    assert availability["admin_grant_only"] is True and availability["admin_only"] is False
+    assert availability["defaults"] == {"admin": True, "user": False, "read_only": False}
     assert by_code["contract_templates.switch"]["admin_only"] is True
     assert by_code["leads.view"]["read_only_safe"] is True
     for d in registry.all_definitions():

@@ -99,7 +99,8 @@ Fields:
 * `defaults`: the value of each access level before any override.
 * `admin_only`: the permission can never be granted to a non-Admin.
 * `admin_grant_only`: only an Admin may grant it (currently `team.invites`, `team.teams`, `team.lead_distribution` and
-  `team.default_seats`; see Stage 11.0).
+  `team.default_seats`, see Stage 11.0; and, since Stage 11.4 Decision 4, `team.manage_availability`). It restricts
+  who may grant the permission, not who may hold it.
 * `read_only_safe`: the permission may be granted to a Read Only member.
 
 The internal fields `description` and `provisional` are **not** exposed. The response is not
