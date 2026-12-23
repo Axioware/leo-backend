@@ -9,6 +9,8 @@ membership is: created pending with the defaults, its starting level recorded wi
 ``set_membership_status``, all as the system actor through ``apps.access.services``.
 The company also starts with ``JobRole.DEFAULT_ROLES`` (Stage 11.0, through
 ``apps.accounts.services.ensure_default_job_roles``), assigned to nobody, the owner included.
+From Stage L1a it also starts with the default boards and stages
+(``apps.pipelines.defaults.seed_new_company_boards``: the company is new, so no lock or read).
 Nothing here writes ``status`` or ``access_level`` itself, so the audit log shows the
 usual ``created``, ``access_level`` and ``status`` entries.
 
@@ -49,6 +51,7 @@ from apps.access.services import (
     set_membership_status,
 )
 from apps.common.retry import retry_on_deadlock
+from apps.pipelines.defaults import seed_new_company_boards
 
 from .models import Company, CompanyMembership, User
 from .services import ensure_default_job_roles
@@ -132,6 +135,7 @@ def provision_workspace(owner, name, timezone="UTC", *, created_by=None):
             raise ProvisioningError("owner_inactive", "The workspace owner is not an active account.")
         company = _create_company(name, timezone, created_by)
         ensure_default_job_roles(company)  # the seven defaults; assigned to nobody
+        seed_new_company_boards(company)  # Stage L1a: the default boards and stages (new company: no lock or read)
         membership = CompanyMembership(company=company, user=owner)  # pending, User (defaults)
         membership.save()
         record_membership_created(SYSTEM, membership)

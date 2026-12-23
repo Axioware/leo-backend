@@ -51,6 +51,10 @@ LOCAL_APPS = [
     "apps.authn",
     "apps.members",
     "apps.availability",
+    "apps.pipelines",
+    "apps.sources",
+    "apps.contacts",
+    "apps.leads",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS

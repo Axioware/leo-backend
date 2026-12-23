@@ -33,8 +33,8 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     on_disk = {f"{a}.{n}" for a, n in loader.graph.nodes}
     assert set(applied_order()) == on_disk
     # 27 of ours + accounts.0004-0007 + authn.0001-0002 + invitations.0002 + 12 of the JWT blacklist
-    # + availability.0001 (Stage 11.4)
-    assert len(on_disk) == 47
+    # + availability.0001 (Stage 11.4) + pipelines, sources, contacts and leads 0001, leads 0002 (L1a)
+    assert len(on_disk) == 52
     assert pending_forward() == []
 
 
@@ -49,6 +49,9 @@ def test_application_order_respects_the_dependencies():
     assert at("accounts.0006_company_created_by") < at("accounts.0007_membershipjobrolechangelog")  # 11.1
     assert at("invitations.0001_initial") < at("invitations.0002_invitation_email_token_digest")  # step 8
     assert at(f"accounts.{ACCOUNTS_3}") < at("availability.0001_initial")  # 11.4
+    for app in ("pipelines", "sources", "contacts"):  # L1a
+        assert at(f"accounts.{ACCOUNTS_3}") < at(f"{app}.0001_initial") < at("leads.0001_initial")
+    assert at("leads.0001_initial") < at("leads.0002_lead_created_by")
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():
@@ -62,17 +65,23 @@ def test_access_0001_declares_exactly_its_two_dependencies():
 def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations_authn_blacklist_and_availability():
     names = table_names()
     # 14 + 3 access + 3 teams + 2 invitations + 2 authn + 2 blacklist + job-role log + 4 availability
-    assert len(names) == 31
+    # + Stage L1a: 2 pipelines + 3 sources + 2 contacts + 13 leads
+    assert len(names) == 51
     assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
     assert [t for t in names if t.startswith("availability_")] == [
         "availability_availabilitychangelog", "availability_memberavailability",
         "availability_membertimeoff", "availability_memberworkinghours",
     ]
+    assert [t for t in names if t.split("_")[0] in ("pipelines", "sources", "contacts")] == [
+        "contacts_contact", "contacts_contactpoint", "pipelines_board", "pipelines_stage",
+        "sources_channel", "sources_source", "sources_vendor",
+    ]
+    assert len([t for t in names if t.startswith("leads_")]) == 13
 
 
 def test_no_application_data_was_created_by_migrating():
     for model in apps.get_models(include_auto_created=True):
-        if model._meta.app_label in {"accounts", "access", "teams", "invitations", "availability"}:
+        if model._meta.app_label in {"accounts", "access", "teams", "invitations", "availability", "pipelines", "sources", "contacts", "leads"}:
             assert rows(f'SELECT count(*) FROM "{model._meta.db_table}"') == [(0,)], model
     assert rows(
         "SELECT count(*) FROM auth_permission WHERE codename = 'operate_company_access'"

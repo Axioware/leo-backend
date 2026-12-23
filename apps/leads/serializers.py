@@ -1,0 +1,165 @@
+"""Stage L1a: request and response shapes of the lead endpoints."""
+
+from rest_framework import serializers
+
+from apps.common.drf import CompanyScopedRelatedField, CompanyScopedSerializerMixin
+from apps.contacts.models import Contact, ContactPoint
+from apps.sources.models import Vendor
+
+from . import constants as c
+from .models import Lead, LeadContact, LeadProperty, LeadSeat, LeadTag, Property
+from .services import ADD_PROPERTY
+
+
+def _trimmed(max_length, required=False):
+    return serializers.CharField(max_length=max_length, required=required, allow_blank=not required, trim_whitespace=True)
+
+
+class LeadCreateSerializer(CompanyScopedSerializerMixin, serializers.Serializer):
+    first_name = _trimmed(100, required=True)
+    last_name = _trimmed(100)
+    phone = _trimmed(254)
+    email = serializers.EmailField(max_length=254, required=False, allow_blank=True)
+    street_address = _trimmed(255)
+    city = _trimmed(100)
+    state = _trimmed(50)
+    postal_code = _trimmed(20)
+    vendor = CompanyScopedRelatedField(queryset=Vendor.objects.all(), required=False, allow_null=True)
+    assign_to = serializers.UUIDField(required=False, allow_null=True)
+    asking_price = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    on_duplicate = serializers.ChoiceField(choices=[ADD_PROPERTY], required=False)
+    duplicate_lead = serializers.UUIDField(required=False)
+
+    def validate(self, attrs):
+        if ("on_duplicate" in attrs) != ("duplicate_lead" in attrs):
+            raise serializers.ValidationError("on_duplicate and duplicate_lead go together.", code="invalid_request")
+        return attrs
+
+
+# --- responses ------------------------------------------------------------------------------
+
+
+class _Ref(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+
+
+class _KeyedRef(_Ref):
+    key = serializers.CharField()
+
+
+class ContactPointSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ContactPoint
+        fields = ["id", "kind", "value", "label", "is_primary", "do_not_disturb"]
+
+
+class ContactSerializer(serializers.ModelSerializer):
+    points = ContactPointSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Contact
+        fields = ["id", "kind", "first_name", "last_name", "company_name", "points"]
+
+
+class LeadContactSerializer(serializers.ModelSerializer):
+    contact = ContactSerializer(read_only=True)
+
+    class Meta:
+        model = LeadContact
+        fields = ["id", "role", "is_primary", "contact"]
+
+
+class PropertySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Property
+        exclude = ["company"]
+
+
+class LeadPropertySerializer(serializers.ModelSerializer):
+    property = PropertySerializer(read_only=True)
+
+    class Meta:
+        model = LeadProperty
+        fields = ["id", "is_primary", "property"]
+
+
+class SeatSerializer(serializers.ModelSerializer):
+    membership_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = LeadSeat
+        fields = ["role", "membership_id", "assigned_at"]
+
+
+class TagRefSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="tag.id", read_only=True)
+    name = serializers.CharField(source="tag.name", read_only=True)
+    color = serializers.CharField(source="tag.color", read_only=True)
+
+    class Meta:
+        model = LeadTag
+        fields = ["id", "name", "color"]
+
+
+class _LeadBase(serializers.ModelSerializer):
+    board = _KeyedRef(read_only=True)
+    stage = _KeyedRef(read_only=True)
+    channel = _Ref(read_only=True, allow_null=True)
+    vendor = _Ref(read_only=True, allow_null=True)
+    source = _Ref(read_only=True, allow_null=True)
+    seats = SeatSerializer(many=True, read_only=True)
+    tags = TagRefSerializer(source="tag_links", many=True, read_only=True)
+
+
+class LeadCardSerializer(_LeadBase):
+    """One row of a lead list: what a board card or table row shows."""
+
+    name = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
+    address = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Lead
+        fields = [
+            "id", "number", "name", "phone", "address", "board", "stage", "stage_entered_at", "temperature",
+            "channel", "vendor", "source", "seats", "tags", "asking_price", "archived_at", "created_at", "updated_at",
+        ]
+
+    @staticmethod
+    def _primary_contact(lead):
+        links = lead.contact_links.all()  # prefetched: the primary link only
+        return links[0].contact if links else None
+
+    def get_name(self, lead) -> str:
+        contact = self._primary_contact(lead)
+        return contact.display_name if contact else ""
+
+    def get_phone(self, lead) -> str:
+        contact = self._primary_contact(lead)
+        points = [p for p in contact.points.all() if p.kind == "phone"] if contact else []
+        return points[0].value if points else ""
+
+    def get_address(self, lead) -> str:
+        links = lead.property_links.all()
+        return links[0].property.one_line_address if links else ""
+
+
+class LeadDetailSerializer(_LeadBase):
+    created_by_id = serializers.UUIDField(read_only=True, allow_null=True)
+    contacts = LeadContactSerializer(source="contact_links", many=True, read_only=True)
+    properties = LeadPropertySerializer(source="property_links", many=True, read_only=True)
+
+    class Meta:
+        model = Lead
+        fields = [
+            "id", "number", "board", "stage", "stage_entered_at", "temperature", "channel", "vendor", "source",
+            *c.MONEY_FIELDS, "contacts", "properties", "seats", "tags", "created_by_id", "version", "archived_at",
+            "created_at", "updated_at",
+        ]
+
+
+class DuplicatePhoneSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    duplicates = LeadCardSerializer(many=True)

@@ -31,6 +31,19 @@ RAW_FOREIGN_KEYS = {
     "availability_ma_company_membership_fk", "availability_wh_company_membership_fk",
     "availability_to_company_membership_fk", "availability_log_company_target_fk",
     "availability_log_company_actor_fk", "availability_log_company_time_off_fk",
+    # Stage L1a: pipelines, sources, contacts and leads (company keys; the last two also carry the board)
+    "pipelines_stage_company_board_fk", "sources_vendor_company_channel_fk",
+    "sources_source_company_vendor_fk", "contacts_point_company_contact_fk",
+    "leads_lead_company_board_fk", "leads_lead_company_channel_fk", "leads_lead_company_vendor_fk",
+    "leads_lead_company_source_fk", "leads_lien_company_property_fk", "leads_lc_company_lead_fk",
+    "leads_lc_company_contact_fk", "leads_lp_company_lead_fk", "leads_lp_company_property_fk",
+    "leads_seat_company_lead_fk", "leads_seat_company_membership_fk",
+    "leads_history_company_lead_fk", "leads_history_company_from_stage_fk",
+    "leads_history_company_actor_fk", "leads_event_company_lead_fk", "leads_event_company_actor_fk",
+    "leads_note_company_lead_fk", "leads_note_company_author_fk", "leads_leadtag_company_lead_fk",
+    "leads_leadtag_company_tag_fk", "leads_attribution_company_lead_fk",
+    "leads_lead_company_board_stage_fk", "leads_history_company_board_to_stage_fk",
+    "leads_lead_company_created_by_fk",  # leads.0002
 }
 EXPECTED_CHECKS = {
     "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",
@@ -69,7 +82,8 @@ def state_models():
 
 def pg_type(db_type):
     db_type = re.sub(r"^varchar", "character varying", db_type)
-    return re.sub(r"^time$", "time without time zone", db_type)  # Stage 11.4: first TimeField
+    db_type = re.sub(r"^time$", "time without time zone", db_type)  # Stage 11.4: first TimeField
+    return re.sub(r"^numeric\((\d+), (\d+)\)$", r"numeric(\1,\2)", db_type)  # Stage L1a: first DecimalField
 
 
 def test_the_tables_are_exactly_those_of_the_migration_state():
@@ -226,9 +240,12 @@ def test_only_the_expected_trigger_and_function_exist():
         ("access_accesschangelog", "access_accesschangelog_append_only_trg"),
         ("accounts_membershipjobrolechangelog", "accounts_membershipjobrolechangelog_append_only_trg"),
         ("availability_availabilitychangelog", "availability_availabilitychangelog_append_only_trg"),
+        ("leads_leadevent", "leads_leadevent_append_only_trg"),  # Stage L1a
+        ("leads_leadstagehistory", "leads_leadstagehistory_append_only_trg"),  # Stage L1a
         ("teams_teamchangelog", "teams_teamchangelog_append_only_trg"),
     ]
     assert sorted(functions) == [
         ("access_accesschangelog_append_only",), ("accounts_membershipjobrolechangelog_append_only",),
-        ("availability_availabilitychangelog_append_only",), ("teams_teamchangelog_append_only",),
+        ("availability_availabilitychangelog_append_only",), ("leads_append_only",),  # Stage L1a: one for both tables
+        ("teams_teamchangelog_append_only",),
     ]

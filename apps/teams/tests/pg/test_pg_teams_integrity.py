@@ -96,6 +96,7 @@ def test_the_teams_migration_reverses_and_reapplies(transactional_db):
             "access_accesschangelog_append_only",
             "accounts_membershipjobrolechangelog_append_only",  # Stage 11.1, not a Teams table
             "availability_availabilitychangelog_append_only",  # Stage 11.4, not a Teams table
+            "leads_append_only",  # Stage L1a, not a Teams table
         ]
     finally:
         guarded_migrate("teams")

@@ -15,6 +15,8 @@ urlpatterns = [
     path(f"{API_PREFIX}{COMPANY_URL_PREFIX}", include("apps.access.urls")),
     path(f"{API_PREFIX}{COMPANY_URL_PREFIX}", include("apps.members.urls")),
     path(f"{API_PREFIX}{COMPANY_URL_PREFIX}", include("apps.availability.urls")),
+    path(f"{API_PREFIX}{COMPANY_URL_PREFIX}", include("apps.pipelines.urls")),
+    path(f"{API_PREFIX}{COMPANY_URL_PREFIX}", include("apps.leads.urls")),
     path(f"{API_PREFIX}invitations/", include("apps.invitations.public_urls")),
     path(f"{API_PREFIX}auth/", include("apps.authn.urls")),
     # OpenAPI schema and Swagger UI

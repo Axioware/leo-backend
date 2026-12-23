@@ -5,6 +5,8 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.forms.models import BaseInlineFormSet
 
+from apps.pipelines.defaults import ensure_default_boards
+
 from .models import Company, CompanyMembership, JobRole, MembershipJobRole, User
 from .services import assign_job_role, ensure_default_job_roles, unassign_job_role
 
@@ -62,6 +64,7 @@ class CompanyAdmin(admin.ModelAdmin):
             # The admin's change view runs in one transaction, so a failure here also undoes
             # the new company; the helper is idempotent and adds missing roles only.
             ensure_default_job_roles(obj)
+            ensure_default_boards(obj)  # Stage L1a: and the default boards and stages
 
     def has_delete_permission(self, request, obj=None):
         # Companies are suspended, never deleted (history must be preserved).
