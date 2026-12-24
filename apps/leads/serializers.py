@@ -7,7 +7,7 @@ from apps.contacts.models import Contact, ContactPoint
 from apps.sources.models import Source, Vendor
 
 from . import constants as c
-from .models import Lead, LeadContact, LeadProperty, LeadSeat, LeadTag, Property
+from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadSeat, LeadTag, Property, Tag
 from .services import ADD_PROPERTY
 
 
@@ -218,7 +218,7 @@ class _ActorSerializer(serializers.Serializer):
 
 
 class ActivityItemSerializer(serializers.Serializer):
-    type = serializers.ChoiceField(choices=["event", "stage_history"])
+    type = serializers.ChoiceField(choices=["event", "stage_history", "note"])
     id = serializers.UUIDField()
     kind = serializers.CharField()
     created_at = serializers.DateTimeField()
@@ -235,3 +235,56 @@ class SeatAssignSerializer(serializers.Serializer):
 
     expected_version = serializers.IntegerField(min_value=1)
     membership = serializers.UUIDField()
+
+
+# --- L1b-3 notes and tags -------------------------------------------------------------------
+
+HEX_COLOR = r"^(#[0-9a-fA-F]{6})?$"
+
+
+class _StrictCharField(serializers.CharField):
+    """A CharField that refuses numbers and booleans instead of turning them into text."""
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class NoteWriteSerializer(serializers.Serializer):
+    """POST: body required. PATCH: body and / or pinned (``partial=True``)."""
+
+    body = _StrictCharField(max_length=10_000, trim_whitespace=True, allow_blank=False)
+    pinned = serializers.BooleanField(required=False)
+
+
+class NoteSerializer(serializers.ModelSerializer):
+    author = serializers.SerializerMethodField()
+
+    class Meta:
+        model = LeadNote
+        fields = ["id", "body", "pinned", "author", "created_at", "updated_at"]
+
+    def get_author(self, note) -> dict | None:
+        member = note.author
+        if member is None:
+            return None
+        return {"membership_id": str(member.pk), "name": f"{member.user.first_name} {member.user.last_name}".strip()}
+
+
+class TagWriteSerializer(serializers.Serializer):
+    """POST: name required, color optional. PATCH: either (``partial=True``)."""
+
+    name = _StrictCharField(max_length=60, trim_whitespace=True, allow_blank=False)
+    color = serializers.RegexField(HEX_COLOR, max_length=7, required=False, allow_blank=True)
+
+    def validate_color(self, value):
+        return value.lower()
+
+
+class TagSerializer(serializers.ModelSerializer):
+    usage_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Tag
+        fields = ["id", "name", "color", "usage_count", "created_at", "updated_at"]

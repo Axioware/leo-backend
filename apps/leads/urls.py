@@ -1,4 +1,4 @@
-"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a, L1b-1 and L1b-2)."""
+"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-3)."""
 
 from django.urls import path
 
@@ -8,8 +8,13 @@ from .views import (
     LeadDetailView,
     LeadListView,
     LeadMoveView,
+    LeadNoteDetailView,
+    LeadNoteListView,
     LeadSeatView,
+    LeadTagView,
     LeadUnarchiveView,
+    TagDetailView,
+    TagListView,
 )
 
 urlpatterns = [
@@ -20,4 +25,9 @@ urlpatterns = [
     path("leads/<uuid:lead_id>/unarchive/", LeadUnarchiveView.as_view(), name="lead-unarchive"),
     path("leads/<uuid:lead_id>/activity/", LeadActivityView.as_view(), name="lead-activity"),
     path("leads/<uuid:lead_id>/seats/<str:role>/", LeadSeatView.as_view(), name="lead-seat"),
+    path("leads/<uuid:lead_id>/notes/", LeadNoteListView.as_view(), name="lead-notes"),
+    path("leads/<uuid:lead_id>/notes/<uuid:note_id>/", LeadNoteDetailView.as_view(), name="lead-note"),
+    path("leads/<uuid:lead_id>/tags/<uuid:tag_id>/", LeadTagView.as_view(), name="lead-tag"),
+    path("tags/", TagListView.as_view(), name="tag-list"),
+    path("tags/<uuid:tag_id>/", TagDetailView.as_view(), name="tag-detail"),
 ]

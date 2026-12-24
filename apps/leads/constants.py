@@ -42,5 +42,13 @@ LEAD_UNARCHIVED = "lead_unarchived"
 LEAD_DELETED = "lead_deleted"
 # L1b-2
 SEAT_CLEARED = "seat_cleared"
+# L1b-3 (identifiers only in their data: never a note's text)
+NOTE_ADDED = "note_added"
+NOTE_EDITED = "note_edited"
+NOTE_PINNED = "note_pinned"
+NOTE_UNPINNED = "note_unpinned"
+NOTE_DELETED = "note_deleted"
+TAG_ADDED = "tag_added"
+TAG_REMOVED = "tag_removed"
 
 MONEY_FIELDS = ("asking_price", "last_offer", "arv", "cash_mao", "rehab_estimate", "novation_mao", "list_price")

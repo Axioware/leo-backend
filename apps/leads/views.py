@@ -1,5 +1,5 @@
 """
-Stages L1a, L1b-1 and L1b-2: lead endpoints, under /api/v1/companies/{company_id}/.
+Stages L1a, L1b-1, L1b-2 and L1b-3: lead endpoints, under /api/v1/companies/{company_id}/.
 
   GET  leads/             leads.view    the leads the member may see (``scope``), filtered, paginated
   POST leads/             leads.create  a new lead (``services.create_lead``), or the add-property
@@ -13,6 +13,15 @@ Stages L1a, L1b-1 and L1b-2: lead endpoints, under /api/v1/companies/{company_id
   GET  leads/{lead_id}/activity/   leads.view   events and stage history, newest first, paginated
   PUT  leads/{lead_id}/seats/{role}/                     Admin   assign / replace a seat (L1b-2)
   DELETE leads/{lead_id}/seats/{role}/?expected_version=N  Admin   clear a seat (L1b-2)
+  GET  leads/{lead_id}/notes/              leads.view   notes not deleted, pinned first, newest first (L1b-3)
+  POST leads/{lead_id}/notes/              leads.edit   add a note; 201
+  PATCH leads/{lead_id}/notes/{note_id}/   leads.edit   body (author or Admin) and / or pinned
+  DELETE leads/{lead_id}/notes/{note_id}/  leads.edit + author or Admin   soft delete; 204
+  PUT  leads/{lead_id}/tags/{tag_id}/      leads.edit   put a tag on the lead (already on it: no-op)
+  DELETE leads/{lead_id}/tags/{tag_id}/    leads.edit   take a tag off the lead (not on it: no-op)
+  GET  tags/                               any member   the company's tags with usage_count
+  POST tags/                               settings.pipelines   create a tag; 201
+  PATCH tags/{tag_id}/                     settings.pipelines   rename / recolour
 
 Visibility comes from ``scope`` only: an out-of-scope, deleted or other company's lead is 404
 ``lead_not_found``, and list filters and search run inside the visible set, so they cannot reveal
@@ -22,6 +31,7 @@ List query parameters (all optional; a malformed value is 400 ``invalid_filter``
   q            text: contact name, organisation, phone or email, street address; a number = lead number
   board, stage, vendor   ids
   temperature  hot | warm | cold | none
+  tag          a tag id; repeat it (?tag=a&tag=b, at most 20) for leads carrying ANY of them (L1b-3)
   archived     false (default: not archived) | true (archived only) | all
   page         page number (25 per page)
 
@@ -31,8 +41,9 @@ JSON bodies only. Errors are ``{"detail", "code"}`` (validation errors add ``fie
       seat_holder_not_found, seat_holder_read_only, invalid_seat_role, not_a_duplicate, address_required,
       lead_would_be_inaccessible (the creator could not see the new lead; nothing was created),
       source_inactive, source_vendor_mismatch, stage_not_on_board, stage_inactive (L1b-1)
-  403 not_authorized (and the standard permission failure)
-  404 lead_not_found, board_not_found, stage_not_found
+  403 not_authorized, not_note_author (and the standard permission failure)
+  404 lead_not_found, board_not_found, stage_not_found, note_not_found, tag_not_found
+  409 tag_name_taken
   409 duplicate_phone, with ``duplicates``: the matching leads the member may see (possibly none)
   409 version_conflict, with ``current_version``
   409 pre_operation_hold_off, move_form_unavailable, with ``gate`` {key, requires} (``gates``)
@@ -57,9 +68,9 @@ from apps.common.drf import NoStoreMixin
 from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
 
-from . import editing, scope, timeline
+from . import editing, notes, scope, tags, timeline
 from .gates import MoveBlocked
-from .models import Lead, LeadContact, LeadProperty, LeadTag
+from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadTag
 from .serializers import (
     ActivityItemSerializer,
     DuplicatePhoneSerializer,
@@ -70,12 +81,18 @@ from .serializers import (
     LeadMoveSerializer,
     LeadUpdateSerializer,
     MoveBlockedSerializer,
+    NoteSerializer,
+    NoteWriteSerializer,
     SeatAssignSerializer,
+    TagSerializer,
+    TagWriteSerializer,
     VersionConflictSerializer,
 )
 from .services import DuplicatePhone, NewLead, create_lead
 
-NOT_FOUND_CODES = {"lead_not_found", "board_not_found", "stage_not_found"}
+NOT_FOUND_CODES = {"lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found"}
+CONFLICT_CODES = {"tag_name_taken"}
+MAX_TAG_FILTER = 20
 CREATE_FIELDS = set(LeadCreateSerializer().fields)
 UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
 MOVE_FIELDS = set(LeadMoveSerializer().fields)
@@ -98,7 +115,11 @@ class _LeadErrorsMixin:
         if isinstance(exc, AccessDenied):
             return _error(exc.message, exc.code, status.HTTP_403_FORBIDDEN)
         if isinstance(exc, AccessValidationError):
-            http = status.HTTP_404_NOT_FOUND if exc.code in NOT_FOUND_CODES else status.HTTP_400_BAD_REQUEST
+            http = (
+                status.HTTP_404_NOT_FOUND if exc.code in NOT_FOUND_CODES
+                else status.HTTP_409_CONFLICT if exc.code in CONFLICT_CODES
+                else status.HTTP_400_BAD_REQUEST
+            )
             return _error(exc.messages[0], exc.code, http)
         return super().handle_exception(exc)
 
@@ -142,6 +163,17 @@ def _filtered(leads, params):
         value = _uuid(params, name)
         if value is not None:
             leads = leads.filter(**{f"{name}_id": value})
+    tag_ids = [raw for raw in params.getlist("tag") if raw != ""]
+    if tag_ids:
+        if len(tag_ids) > MAX_TAG_FILTER:
+            raise AccessValidationError("invalid_filter", f"At most {MAX_TAG_FILTER} tag filters.")
+        try:
+            wanted = {uuid.UUID(raw) for raw in tag_ids}
+        except ValueError:
+            raise AccessValidationError("invalid_filter", "tag must be an id.") from None
+        # ANY of the tags. The lead set is already the member's visible set; a tag id of another
+        # company simply matches nothing.
+        leads = leads.filter(Exists(LeadTag.objects.filter(lead_id=OuterRef("pk"), tag_id__in=wanted)))
     temperature = params.get("temperature")
     if temperature:
         if temperature not in ("hot", "warm", "cold", "none"):
@@ -184,7 +216,7 @@ class _LeadView(NoStoreMixin, _LeadErrorsMixin, CompanyAPIView):
 FILTER_PARAMS = [
     OpenApiParameter(name, OpenApiTypes.STR, required=False)
     for name in ("q", "board", "stage", "vendor", "temperature", "archived")
-]
+] + [OpenApiParameter("tag", OpenApiTypes.UUID, required=False, many=True)]
 
 
 class LeadListView(_LeadView):
@@ -406,3 +438,144 @@ class LeadSeatView(_LeadView):
                            effective_permissions(request, request.tenant), lead_id,
                            serializer.validated_data["expected_version"], role)
         return _detail_response(lead_id)
+
+
+# --- L1b-3 notes ----------------------------------------------------------------------------
+
+NOTE_FIELDS = set(NoteWriteSerializer().fields)
+
+
+class LeadNoteListView(_LeadView):
+    permission_required = {"get": "leads.view", "post": "leads.edit"}
+
+    @extend_schema(responses={200: NoteSerializer(many=True), 403: ERROR, 404: ERROR})
+    def get(self, request, company_id, lead_id):
+        """The lead's notes (not deleted), pinned first, then newest first, 25 per page."""
+        found = notes.visible_notes(request.company.pk, request.membership.pk, self.lead_scope(request), lead_id)
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(found, request, view=self)
+        return paginator.get_paginated_response(NoteSerializer(page, many=True).data)
+
+    @extend_schema(request=NoteWriteSerializer, responses={201: NoteSerializer, 400: ERROR, 403: ERROR, 404: ERROR})
+    def post(self, request, company_id, lead_id):
+        """Add a team note (1 to 10,000 characters; may be sent pinned)."""
+        body, error = _body(request, NOTE_FIELDS)
+        if error:
+            return error
+        serializer = NoteWriteSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        data = serializer.validated_data
+        note = notes.add_note(Actor.api(request.membership), request.company.pk,
+                              effective_permissions(request, request.tenant), lead_id, data["body"],
+                              data.get("pinned", False))
+        return Response(NoteSerializer(_note(note.pk)).data, status=status.HTTP_201_CREATED)
+
+
+def _note(note_id):
+    return LeadNote.objects.select_related("author__user").get(pk=note_id)
+
+
+class LeadNoteDetailView(_LeadView):
+    permission_required = {"patch": "leads.edit", "delete": "leads.edit"}
+
+    @extend_schema(request=NoteWriteSerializer, responses={200: NoteSerializer, 400: ERROR, 403: ERROR, 404: ERROR})
+    def patch(self, request, company_id, lead_id, note_id):
+        """
+        Change the text (the author or an Admin) and / or pin / unpin (anyone who can edit the lead).
+        Notes have no version: the last change wins. Unchanged values change nothing.
+        """
+        body, error = _body(request, NOTE_FIELDS)
+        if error:
+            return error
+        if not body:
+            return _error("Send body and / or pinned.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        serializer = NoteWriteSerializer(data=body, partial=True)
+        if error := _valid(serializer):
+            return error
+        note = notes.update_note(Actor.api(request.membership), request.company.pk,
+                                 effective_permissions(request, request.tenant), lead_id, note_id,
+                                 dict(serializer.validated_data))
+        return Response(NoteSerializer(_note(note.pk)).data)
+
+    @extend_schema(responses={204: None, 403: ERROR, 404: ERROR})
+    def delete(self, request, company_id, lead_id, note_id):
+        """Delete a note (the author or an Admin). It leaves the note list and the timeline."""
+        notes.delete_note(Actor.api(request.membership), request.company.pk,
+                          effective_permissions(request, request.tenant), lead_id, note_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# --- L1b-3 tags -----------------------------------------------------------------------------
+
+TAG_FIELDS = set(TagWriteSerializer().fields)
+
+
+class LeadTagView(_LeadView):
+    permission_required = {"put": "leads.edit", "delete": "leads.edit"}
+
+    @extend_schema(request=None, responses={200: LeadDetailSerializer, 403: ERROR, 404: ERROR})
+    def put(self, request, company_id, lead_id, tag_id):
+        """Put one of the company's tags on the lead. Already on it: no change."""
+        tags.add_tag(Actor.api(request.membership), request.company.pk,
+                     effective_permissions(request, request.tenant), lead_id, tag_id)
+        return _detail_response(lead_id)
+
+    @extend_schema(responses={200: LeadDetailSerializer, 403: ERROR, 404: ERROR})
+    def delete(self, request, company_id, lead_id, tag_id):
+        """Take a tag off the lead. Not on it: no change."""
+        tags.remove_tag(Actor.api(request.membership), request.company.pk,
+                        effective_permissions(request, request.tenant), lead_id, tag_id)
+        return _detail_response(lead_id)
+
+
+class _TagView(_LeadView):
+    def tag_response(self, request, tag_id, http=status.HTTP_200_OK):
+        tag = tags.company_tags(request.company.pk, request.membership.pk, self.lead_scope(request)).get(pk=tag_id)
+        return Response(TagSerializer(tag).data, status=http)
+
+
+class TagListView(_TagView):
+    permission_required = {"get": MEMBER_ONLY, "post": "settings.pipelines"}
+
+    @extend_schema(responses={200: TagSerializer(many=True), 403: ERROR})
+    def get(self, request, company_id):
+        """
+        The company's lead tags by name (not paginated), each with usage_count: the leads YOU may
+        see that carry it (deleted leads excluded, archived included).
+        """
+        found = tags.company_tags(request.company.pk, request.membership.pk, self.lead_scope(request))
+        return Response(TagSerializer(found, many=True).data)
+
+    @extend_schema(request=TagWriteSerializer, responses={201: TagSerializer, 400: ERROR, 403: ERROR, 409: ERROR})
+    def post(self, request, company_id):
+        """Create a tag (Settings: Pipelines). Names are unique ignoring case; color is #rrggbb or empty."""
+        body, error = _body(request, TAG_FIELDS)
+        if error:
+            return error
+        serializer = TagWriteSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        data = serializer.validated_data
+        tag = tags.create_tag(Actor.api(request.membership), request.company.pk,
+                              effective_permissions(request, request.tenant), data["name"], data.get("color", ""))
+        return self.tag_response(request, tag.pk, status.HTTP_201_CREATED)
+
+
+class TagDetailView(_TagView):
+    permission_required = {"patch": "settings.pipelines"}
+
+    @extend_schema(request=TagWriteSerializer, responses={200: TagSerializer, 400: ERROR, 403: ERROR, 404: ERROR, 409: ERROR})
+    def patch(self, request, company_id, tag_id):
+        """Rename and / or recolour a tag (Settings: Pipelines)."""
+        body, error = _body(request, TAG_FIELDS)
+        if error:
+            return error
+        if not body:
+            return _error("Send name and / or color.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        serializer = TagWriteSerializer(data=body, partial=True)
+        if error := _valid(serializer):
+            return error
+        tag = tags.update_tag(Actor.api(request.membership), request.company.pk,
+                              effective_permissions(request, request.tenant), tag_id, dict(serializer.validated_data))
+        return self.tag_response(request, tag.pk)

@@ -116,3 +116,92 @@ def test_query_count_is_flat(lead, moves, django_assert_max_num_queries):
         move(s, lead_id, keys[i % 2], i + 1)
     with django_assert_max_num_queries(12):
         assert api(s, "admin").get(activity_url(s, lead_id)).status_code == 200
+
+
+# --- L1b-3: notes as the third source, note and tag events ---------------------------------
+
+
+def notes_url(s, lead_id):
+    return reverse("lead-notes", kwargs={"company_id": s["c1"].pk, "lead_id": lead_id})
+
+
+def test_notes_appear_with_current_text_and_deleted_ones_disappear(lead):
+    s = lead
+    lead_id = s["lead"]["id"]
+    kept = api(s, "user").post(notes_url(s, lead_id), {"body": "first draft"}, format="json").json()
+    gone = api(s, "user").post(notes_url(s, lead_id), {"body": "to delete"}, format="json").json()
+    note_url = reverse("lead-note", kwargs={"company_id": s["c1"].pk, "lead_id": lead_id, "note_id": kept["id"]})
+    api(s, "user").patch(note_url, {"body": "final text", "pinned": True}, format="json")
+    gone_url = reverse("lead-note", kwargs={"company_id": s["c1"].pk, "lead_id": lead_id, "note_id": gone["id"]})
+    api(s, "user").delete(gone_url)
+    items = api(s, "ro").get(activity_url(s, lead_id)).json()["results"]
+    notes = [i for i in items if i["type"] == "note"]
+    assert [n["id"] for n in notes] == [kept["id"]]
+    note = notes[0]
+    assert note["kind"] == "note" and note["source"] == "api"
+    assert note["actor"]["membership_id"] == str(s["user"].pk)
+    assert note["data"]["body"] == "final text" and note["data"]["pinned"] is True and note["data"]["updated_at"]
+    assert note["created_at"] == kept["created_at"]
+    kinds = [i["kind"] for i in items if i["type"] == "event"]
+    for kind in ("note_added", "note_edited", "note_pinned", "note_deleted"):
+        assert kind in kinds
+    # The deleted note's events stay, and no event carries a note's text.
+    for item in items:
+        if item["type"] == "event":
+            assert "to delete" not in str(item["data"]) and "final text" not in str(item["data"])
+
+
+def test_tag_events_appear(lead):
+    s = lead
+    from apps.leads.models import Tag
+
+    lead_id = s["lead"]["id"]
+    tag = Tag.objects.create(company=s["c1"], name="Probate")
+    url = reverse("lead-tag", kwargs={"company_id": s["c1"].pk, "lead_id": lead_id, "tag_id": tag.pk})
+    api(s, "user").put(url)
+    api(s, "user").delete(url)
+    items = api(s, "admin").get(activity_url(s, lead_id)).json()["results"]
+    assert [i["kind"] for i in items[:2]] == ["tag_removed", "tag_added"]
+    assert items[0]["data"] == {"tag": str(tag.pk)}
+
+
+def test_a_note_sorts_between_history_and_events_at_one_instant(lead, monkeypatch):
+    s = lead
+    from apps.leads.models import LeadNote
+
+    lead = Lead.objects.get(pk=s["lead"]["id"])
+    at = timezone.now() + timedelta(days=1)
+    monkeypatch.setattr(timezone, "now", lambda: at)
+    add_event(lead)
+    note = LeadNote.objects.create(company_id=lead.company_id, lead=lead, author=s["user"], body="n")
+    history = LeadStageHistory(company_id=lead.company_id, lead=lead, board=lead.board, to_stage=lead.stage)
+    history.set_actor(Actor.system())
+    history.save()
+    rows = list(timeline.activity(lead))
+    assert [r[0] for r in rows[:3]] == ["stage_history", "note", "event"]
+    assert rows[1][1] == note.pk and [r[2] for r in rows[:3]] == [at] * 3
+    assert list(timeline.activity(lead)) == rows
+
+
+def test_pagination_counts_notes(lead):
+    s = lead
+    lead_id = s["lead"]["id"]
+    for i in range(12):
+        api(s, "user").post(notes_url(s, lead_id), {"body": f"n{i}"}, format="json")
+    first = api(s, "admin").get(activity_url(s, lead_id)).json()
+    second = api(s, "admin").get(activity_url(s, lead_id), {"page": 2}).json()
+    # creation (3) + 12 notes + 12 note_added events = 27
+    assert first["count"] == 27 and len(first["results"]) == 25 and len(second["results"]) == 2
+    seen = [i["id"] for i in first["results"] + second["results"]]
+    assert len(set(seen)) == 27
+
+
+@pytest.mark.parametrize("n", [1, 15])
+def test_query_count_is_flat_with_notes(lead, n, django_assert_max_num_queries):
+    s = lead
+    lead_id = s["lead"]["id"]
+    for i in range(n):
+        who = ("user", "admin", "ro")[i % 2]
+        api(s, who).post(notes_url(s, lead_id), {"body": f"n{i}"}, format="json")
+    with django_assert_max_num_queries(12):
+        assert api(s, "admin").get(activity_url(s, lead_id)).status_code == 200
