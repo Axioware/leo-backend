@@ -4,7 +4,7 @@ from rest_framework import serializers
 
 from apps.common.drf import CompanyScopedRelatedField, CompanyScopedSerializerMixin
 from apps.contacts.models import Contact, ContactPoint
-from apps.sources.models import Vendor
+from apps.sources.models import Source, Vendor
 
 from . import constants as c
 from .models import Lead, LeadContact, LeadProperty, LeadSeat, LeadTag, Property
@@ -163,3 +163,65 @@ class DuplicatePhoneSerializer(serializers.Serializer):
     detail = serializers.CharField()
     code = serializers.CharField()
     duplicates = LeadCardSerializer(many=True)
+
+
+# --- L1b-1 requests and responses -----------------------------------------------------------
+
+
+class LeadUpdateSerializer(CompanyScopedSerializerMixin, serializers.Serializer):
+    """PATCH: expected_version plus any of the editable fields (sent = changed to that value)."""
+
+    expected_version = serializers.IntegerField(min_value=1)
+    temperature = serializers.ChoiceField(choices=c.TEMPERATURES, required=False, allow_blank=True)
+    asking_price = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    last_offer = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    arv = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    cash_mao = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    rehab_estimate = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    novation_mao = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    list_price = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    vendor = CompanyScopedRelatedField(queryset=Vendor.objects.all(), required=False, allow_null=True)
+    source = CompanyScopedRelatedField(queryset=Source.objects.all(), required=False, allow_null=True)
+
+
+class LeadMoveSerializer(serializers.Serializer):
+    expected_version = serializers.IntegerField(min_value=1)
+    board = serializers.UUIDField()
+    stage = serializers.UUIDField()
+    reason = serializers.CharField(max_length=200, required=False, allow_blank=True, trim_whitespace=True, default="")
+
+
+class ExpectedVersionSerializer(serializers.Serializer):
+    expected_version = serializers.IntegerField(min_value=1)
+
+
+class VersionConflictSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    current_version = serializers.IntegerField()
+
+
+class _GateSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    requires = serializers.ListField(child=serializers.CharField())
+
+
+class MoveBlockedSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    gate = _GateSerializer()
+
+
+class _ActorSerializer(serializers.Serializer):
+    membership_id = serializers.UUIDField()
+    name = serializers.CharField()
+
+
+class ActivityItemSerializer(serializers.Serializer):
+    type = serializers.ChoiceField(choices=["event", "stage_history"])
+    id = serializers.UUIDField()
+    kind = serializers.CharField()
+    created_at = serializers.DateTimeField()
+    source = serializers.CharField()
+    actor = _ActorSerializer(allow_null=True)
+    data = serializers.DictField()

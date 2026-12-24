@@ -34,5 +34,11 @@ CONTACT_ROLES = ((SELLER, "Seller"), (CO_OWNER, "Co-owner"), (REPRESENTATIVE, "R
 LEAD_CREATED = "lead_created"
 PROPERTY_ADDED = "property_added"
 SEAT_ASSIGNED = "seat_assigned"
+# L1b-1
+LEAD_UPDATED = "lead_updated"
+STAGE_CHANGED = "stage_changed"
+LEAD_ARCHIVED = "lead_archived"
+LEAD_UNARCHIVED = "lead_unarchived"
+LEAD_DELETED = "lead_deleted"
 
 MONEY_FIELDS = ("asking_price", "last_offer", "arv", "cash_mao", "rehab_estimate", "novation_mao", "list_price")

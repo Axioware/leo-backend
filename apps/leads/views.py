@@ -1,10 +1,16 @@
 """
-Stage L1a: lead endpoints, under /api/v1/companies/{company_id}/.
+Stages L1a and L1b-1: lead endpoints, under /api/v1/companies/{company_id}/.
 
   GET  leads/             leads.view    the leads the member may see (``scope``), filtered, paginated
   POST leads/             leads.create  a new lead (``services.create_lead``), or the add-property
                                         choice of a duplicate phone
   GET  leads/{lead_id}/   leads.view    one lead with its contacts, properties, seats and tags
+  PATCH leads/{lead_id}/  leads.edit    edit fields (``editing.update_lead``); expected_version
+  DELETE leads/{lead_id}/?expected_version=N   leads.delete   soft delete; 204
+  POST leads/{lead_id}/move/       leads.edit   stage move (``editing.move_lead``, move gates)
+  POST leads/{lead_id}/archive/    leads.edit   archive (no-op if archived)
+  POST leads/{lead_id}/unarchive/  leads.edit   unarchive (no-op if not archived)
+  GET  leads/{lead_id}/activity/   leads.view   events and stage history, newest first, paginated
 
 Visibility comes from ``scope`` only: an out-of-scope, deleted or other company's lead is 404
 ``lead_not_found``, and list filters and search run inside the visible set, so they cannot reveal
@@ -21,10 +27,13 @@ JSON bodies only. Errors are ``{"detail", "code"}`` (validation errors add ``fie
 ``Cache-Control: no-store``:
   400 invalid_request, unknown_field, invalid_filter, intake_stage_missing, vendor_inactive,
       seat_holder_not_found, seat_holder_read_only, invalid_seat_role, not_a_duplicate, address_required,
-      lead_would_be_inaccessible (the creator could not see the new lead; nothing was created)
+      lead_would_be_inaccessible (the creator could not see the new lead; nothing was created),
+      source_inactive, source_vendor_mismatch, stage_not_on_board, stage_inactive (L1b-1)
   403 not_authorized (and the standard permission failure)
-  404 lead_not_found
+  404 lead_not_found, board_not_found, stage_not_found
   409 duplicate_phone, with ``duplicates``: the matching leads the member may see (possibly none)
+  409 version_conflict, with ``current_version``
+  409 pre_operation_hold_off, move_form_unavailable, with ``gate`` {key, requires} (``gates``)
 """
 
 import uuid
@@ -46,13 +55,27 @@ from apps.common.drf import NoStoreMixin
 from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
 
-from . import scope
+from . import editing, scope, timeline
+from .gates import MoveBlocked
 from .models import Lead, LeadContact, LeadProperty, LeadTag
-from .serializers import DuplicatePhoneSerializer, LeadCardSerializer, LeadCreateSerializer, LeadDetailSerializer
+from .serializers import (
+    ActivityItemSerializer,
+    DuplicatePhoneSerializer,
+    ExpectedVersionSerializer,
+    LeadCardSerializer,
+    LeadCreateSerializer,
+    LeadDetailSerializer,
+    LeadMoveSerializer,
+    LeadUpdateSerializer,
+    MoveBlockedSerializer,
+    VersionConflictSerializer,
+)
 from .services import DuplicatePhone, NewLead, create_lead
 
-NOT_FOUND_CODES = {"lead_not_found"}
+NOT_FOUND_CODES = {"lead_not_found", "board_not_found", "stage_not_found"}
 CREATE_FIELDS = set(LeadCreateSerializer().fields)
+UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
+MOVE_FIELDS = set(LeadMoveSerializer().fields)
 
 
 def _error(detail, code, http, **extra):
@@ -64,6 +87,11 @@ class _LeadErrorsMixin:
         if isinstance(exc, DuplicatePhone):
             cards = LeadCardSerializer(_cards(Lead.objects.filter(pk__in=exc.duplicates)).order_by("number"), many=True).data
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, duplicates=cards)
+        if isinstance(exc, editing.VersionConflict):
+            return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, current_version=exc.current)
+        if isinstance(exc, MoveBlocked):
+            gate = {"key": exc.gate.key, "requires": list(exc.gate.requires)}
+            return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, gate=gate)
         if isinstance(exc, AccessDenied):
             return _error(exc.message, exc.code, status.HTTP_403_FORBIDDEN)
         if isinstance(exc, AccessValidationError):
@@ -197,8 +225,32 @@ class LeadListView(_LeadView):
         return Response(LeadDetailSerializer(lead).data, status=http)
 
 
+def _body(request, allowed):
+    """The JSON object body, or an error Response (not an object, unknown fields)."""
+    body = request.data
+    if not isinstance(body, dict):
+        return None, _error("Send a JSON object.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        return None, _error(f"Unknown field(s): {', '.join(unknown)}.", "unknown_field", status.HTTP_400_BAD_REQUEST)
+    return body, None
+
+
+def _valid(serializer):
+    if serializer.is_valid():
+        return None
+    return _error("Some fields are not valid.", "invalid_request", status.HTTP_400_BAD_REQUEST, fields=serializer.errors)
+
+
+def _detail_response(lead_id):
+    return Response(LeadDetailSerializer(_detail(Lead.objects.filter(pk=lead_id)).get()).data)
+
+
+MUTATION_ERRORS = {400: ERROR, 403: ERROR, 404: ERROR, 409: VersionConflictSerializer}
+
+
 class LeadDetailView(_LeadView):
-    permission_required = {"get": "leads.view"}
+    permission_required = {"get": "leads.view", "patch": "leads.edit", "delete": "leads.delete"}
 
     @extend_schema(responses={200: LeadDetailSerializer, 403: ERROR, 404: ERROR})
     def get(self, request, company_id, lead_id):
@@ -207,3 +259,105 @@ class LeadDetailView(_LeadView):
             request.company.pk, request.membership.pk, self.lead_scope(request), lead_id, prepare=_detail,
         )
         return Response(LeadDetailSerializer(lead).data)
+
+    @extend_schema(request=LeadUpdateSerializer, responses={200: LeadDetailSerializer, **MUTATION_ERRORS})
+    def patch(self, request, company_id, lead_id):
+        """
+        Edit temperature, the money figures, vendor and source. expected_version is required; a
+        stale one is 409 version_conflict. Nothing changed: the lead is returned as it is.
+        """
+        body, error = _body(request, UPDATE_FIELDS)
+        if error:
+            return error
+        serializer = LeadUpdateSerializer(data=body, context={"request": request, "view": self})
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_version")
+        editing.update_lead(Actor.api(request.membership), request.company.pk,
+                            effective_permissions(request, request.tenant), lead_id, version, changes)
+        return _detail_response(lead_id)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("expected_version", OpenApiTypes.INT, required=True)],
+        responses={204: None, **MUTATION_ERRORS},
+    )
+    def delete(self, request, company_id, lead_id):
+        """Soft-delete the lead (?expected_version=N). It then disappears from every lead endpoint."""
+        serializer = ExpectedVersionSerializer(data=request.query_params)
+        if error := _valid(serializer):
+            return error
+        editing.delete_lead(Actor.api(request.membership), request.company.pk,
+                            effective_permissions(request, request.tenant), lead_id,
+                            serializer.validated_data["expected_version"])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class LeadMoveView(_LeadView):
+    permission_required = {"post": "leads.edit"}
+
+    @extend_schema(
+        request=LeadMoveSerializer,
+        responses={200: LeadDetailSerializer, 400: ERROR, 403: ERROR, 404: ERROR,
+                   409: OpenApiResponse(MoveBlockedSerializer, description="version_conflict or a refused move gate")},
+    )
+    def post(self, request, company_id, lead_id):
+        """Move the lead to a stage (on the same or another board). Moving to its own stage changes nothing."""
+        body, error = _body(request, MOVE_FIELDS)
+        if error:
+            return error
+        serializer = LeadMoveSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        data = serializer.validated_data
+        editing.move_lead(Actor.api(request.membership), request.company.pk,
+                          effective_permissions(request, request.tenant), lead_id, data["expected_version"],
+                          data["board"], data["stage"], data["reason"])
+        return _detail_response(lead_id)
+
+
+class _ArchiveView(_LeadView):
+    permission_required = {"post": "leads.edit"}
+    service = None
+
+    def post(self, request, company_id, lead_id):
+        body, error = _body(request, {"expected_version"})
+        if error:
+            return error
+        serializer = ExpectedVersionSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        type(self).service(Actor.api(request.membership), request.company.pk,
+                          effective_permissions(request, request.tenant), lead_id,
+                          serializer.validated_data["expected_version"])
+        return _detail_response(lead_id)
+
+
+class LeadArchiveView(_ArchiveView):
+    service = staticmethod(editing.archive_lead)
+
+    @extend_schema(request=ExpectedVersionSerializer, responses={200: LeadDetailSerializer, **MUTATION_ERRORS})
+    def post(self, request, company_id, lead_id):
+        """Archive the lead (already archived: no change). Archived leads leave the default list."""
+        return super().post(request, company_id, lead_id)
+
+
+class LeadUnarchiveView(_ArchiveView):
+    service = staticmethod(editing.unarchive_lead)
+
+    @extend_schema(request=ExpectedVersionSerializer, responses={200: LeadDetailSerializer, **MUTATION_ERRORS})
+    def post(self, request, company_id, lead_id):
+        """Unarchive the lead (not archived: no change)."""
+        return super().post(request, company_id, lead_id)
+
+
+class LeadActivityView(_LeadView):
+    permission_required = {"get": "leads.view"}
+
+    @extend_schema(responses={200: ActivityItemSerializer(many=True), 403: ERROR, 404: ERROR})
+    def get(self, request, company_id, lead_id):
+        """The lead's activity (events and stage history), newest first, 25 per page."""
+        lead = scope.get_visible_lead(request.company.pk, request.membership.pk, self.lead_scope(request), lead_id)
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(timeline.activity(lead), request, view=self)
+        return paginator.get_paginated_response(timeline.render(page))
