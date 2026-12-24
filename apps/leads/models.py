@@ -8,7 +8,7 @@ duplicate phone "offers to open the deal"). There is no separate Deal model.
   Lead               number, board + stage, temperature, vendor/source/channel, money figures
   Property           one real-estate property: address, facts, tax/value, owner and loan figures
   PropertyLien       the property's liens (type, amount)
-  LeadContact        a contact on a lead, with a role; exactly one primary per lead
+  LeadContact        a person on a lead: role, side, label, order; at most one primary per lead
   LeadProperty       a property on a lead; exactly one primary per lead
   LeadSeat           who holds each seat on the lead (constants.SEAT_ROLES), one person per seat
   LeadStageHistory   every stage the lead entered (append-only)
@@ -245,10 +245,20 @@ class PropertyLien(UUIDModel):
 
 
 class LeadContact(UUIDModel):
+    """
+    One person (``Contact``, shared across deals) on one deal: the deal-specific part. A person holds
+    one role per deal (unique lead + contact); several people may share a role; at most one link per
+    deal is primary (partial unique index). "Exactly one primary on a deal that has contacts" is kept
+    by the services in ``leads.contacts`` (the primary cannot be removed, only replaced); legacy deals
+    without a primary are left as they are (no invented primary).
+    """
+
     company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="+", db_index=False)
     lead = models.ForeignKey(Lead, on_delete=models.PROTECT, related_name="contact_links", db_index=False)
     contact = models.ForeignKey(Contact, on_delete=models.PROTECT, related_name="lead_links", db_index=False)
     role = models.CharField(max_length=20, choices=c.CONTACT_ROLES, default=c.SELLER)
+    side = models.CharField(max_length=10, choices=c.CONTACT_SIDES, blank=True, default="")  # "" = not set
+    label = models.CharField(max_length=c.LABEL_MAX, blank=True, default="")
     is_primary = models.BooleanField(default=False)
     position = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -258,7 +268,12 @@ class LeadContact(UUIDModel):
         constraints = [
             models.UniqueConstraint(fields=["lead", "contact"], name="leads_lc_lead_contact_unique"),
             models.UniqueConstraint(fields=["lead"], condition=Q(is_primary=True), name="leads_lc_one_primary"),
-            models.CheckConstraint(condition=Q(role__in=[v for v, _ in c.CONTACT_ROLES]), name="leads_lc_role_valid"),
+            models.CheckConstraint(condition=Q(role__in=list(c.CONTACT_ROLE_VALUES)), name="leads_lc_role_valid"),
+            models.CheckConstraint(condition=Q(side__in=["", *c.CONTACT_SIDE_VALUES]), name="leads_lc_side_valid"),
+            models.CheckConstraint(
+                condition=Q(side="") | Q(role__in=list(c.ROLES_WITH_SIDE)), name="leads_lc_side_only_for_roles",
+            ),
+            models.CheckConstraint(condition=Q(label=Trim("label")), name="leads_lc_label_trimmed"),
         ]
         indexes = [models.Index(fields=["contact"], name="leads_lc_contact_idx")]
 

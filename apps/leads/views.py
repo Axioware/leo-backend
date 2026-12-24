@@ -22,6 +22,11 @@ Stages L1a, L1b-1, L1b-2 and L1b-3: lead endpoints, under /api/v1/companies/{com
   GET  tags/                               any member   the company's tags with usage_count
   POST tags/                               settings.pipelines   create a tag; 201
   PATCH tags/{tag_id}/                     settings.pipelines   rename / recolour
+  GET  leads/{lead_id}/contacts/                    leads.view   the people on the deal (L1b-4a.1)
+  POST leads/{lead_id}/contacts/                    leads.edit   put an existing or new person on it; 201
+  PATCH leads/{lead_id}/contacts/{link_id}/         leads.edit   role, side, label, make primary
+  DELETE leads/{lead_id}/contacts/{link_id}/?expected_version=N   leads.edit   take off (not the primary)
+  PATCH leads/{lead_id}/contacts/{link_id}/person/  leads.edit   edit the shared person (expected_contact_version)
 
 Visibility comes from ``scope`` only: an out-of-scope, deleted or other company's lead is 404
 ``lead_not_found``, and list filters and search run inside the visible set, so they cannot reveal
@@ -40,10 +45,14 @@ JSON bodies only. Errors are ``{"detail", "code"}`` (validation errors add ``fie
   400 invalid_request, unknown_field, invalid_filter, intake_stage_missing, vendor_inactive,
       seat_holder_not_found, seat_holder_read_only, invalid_seat_role, not_a_duplicate, address_required,
       lead_would_be_inaccessible (the creator could not see the new lead; nothing was created),
-      source_inactive, source_vendor_mismatch, stage_not_on_board, stage_inactive (L1b-1)
+      source_inactive, source_vendor_mismatch, stage_not_on_board, stage_inactive (L1b-1),
+      invalid_role, invalid_side, side_not_allowed, invalid_label, invalid_kind, name_required,
+      cannot_unset_primary (L1b-4a.1)
   403 not_authorized, not_note_author (and the standard permission failure)
-  404 lead_not_found, board_not_found, stage_not_found, note_not_found, tag_not_found
-  409 tag_name_taken
+  404 lead_not_found, board_not_found, stage_not_found, note_not_found, tag_not_found,
+      contact_link_not_found, contact_not_found (L1b-4a.1)
+  409 tag_name_taken, contact_already_on_lead, primary_contact_locked (L1b-4a.1)
+  409 contact_version_conflict, with ``current_version`` (the person's)
   409 duplicate_phone, with ``duplicates``: the matching leads the member may see (possibly none)
   409 version_conflict, with ``current_version``
   409 pre_operation_hold_off, move_form_unavailable, with ``gate`` {key, requires} (``gates``)
@@ -68,14 +77,19 @@ from apps.common.drf import NoStoreMixin
 from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
 
-from . import editing, notes, scope, tags, timeline
+from . import contacts, editing, notes, scope, tags, timeline
 from .gates import MoveBlocked
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadTag
 from .serializers import (
     ActivityItemSerializer,
+    ContactLinkCreateSerializer,
+    ContactLinkUpdateSerializer,
+    ContactSerializer,
+    ContactVersionConflictSerializer,
     DuplicatePhoneSerializer,
     ExpectedVersionSerializer,
     LeadCardSerializer,
+    LeadContactsSerializer,
     LeadCreateSerializer,
     LeadDetailSerializer,
     LeadMoveSerializer,
@@ -83,6 +97,7 @@ from .serializers import (
     MoveBlockedSerializer,
     NoteSerializer,
     NoteWriteSerializer,
+    PersonUpdateSerializer,
     SeatAssignSerializer,
     TagSerializer,
     TagWriteSerializer,
@@ -90,8 +105,11 @@ from .serializers import (
 )
 from .services import DuplicatePhone, NewLead, create_lead
 
-NOT_FOUND_CODES = {"lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found"}
-CONFLICT_CODES = {"tag_name_taken"}
+NOT_FOUND_CODES = {
+    "lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found",
+    "contact_link_not_found", "contact_not_found",
+}
+CONFLICT_CODES = {"tag_name_taken", "contact_already_on_lead", "primary_contact_locked"}
 MAX_TAG_FILTER = 20
 CREATE_FIELDS = set(LeadCreateSerializer().fields)
 UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
@@ -107,7 +125,7 @@ class _LeadErrorsMixin:
         if isinstance(exc, DuplicatePhone):
             cards = LeadCardSerializer(_cards(Lead.objects.filter(pk__in=exc.duplicates)).order_by("number"), many=True).data
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, duplicates=cards)
-        if isinstance(exc, editing.VersionConflict):
+        if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict)):
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, current_version=exc.current)
         if isinstance(exc, MoveBlocked):
             gate = {"key": exc.gate.key, "requires": list(exc.gate.requires)}
@@ -579,3 +597,123 @@ class TagDetailView(_TagView):
         tag = tags.update_tag(Actor.api(request.membership), request.company.pk,
                               effective_permissions(request, request.tenant), tag_id, dict(serializer.validated_data))
         return self.tag_response(request, tag.pk)
+
+
+# --- L1b-4a.1 contacts on a deal ------------------------------------------------------------
+
+LINK_CREATE_FIELDS = set(ContactLinkCreateSerializer().fields)
+LINK_UPDATE_FIELDS = set(ContactLinkUpdateSerializer().fields)
+PERSON_CREATE_FIELDS = {"first_name", "last_name", "company_name", "notes", "kind"}
+PERSON_UPDATE_FIELDS = set(PersonUpdateSerializer().fields)
+CONTACT_ERRORS = {400: ERROR, 403: ERROR, 404: ERROR, 409: VersionConflictSerializer}
+
+
+def _contacts_response(lead_id, http=status.HTTP_200_OK):
+    lead = Lead.objects.get(pk=lead_id)
+    data = {"lead_version": lead.version, "contacts": contacts.links_of(lead)}
+    return Response(LeadContactsSerializer(data).data, status=http)
+
+
+class LeadContactListView(_LeadView):
+    permission_required = {"get": "leads.view", "post": "leads.edit"}
+
+    @extend_schema(responses={200: LeadContactsSerializer, 403: ERROR, 404: ERROR})
+    def get(self, request, company_id, lead_id):
+        """The people on this deal, primary first, with the lead's version."""
+        lead, links = contacts.visible_lead_contacts(
+            request.company.pk, request.membership.pk, self.lead_scope(request), lead_id,
+        )
+        return Response(LeadContactsSerializer({"lead_version": lead.version, "contacts": links}).data)
+
+    @extend_schema(request=ContactLinkCreateSerializer, responses={201: LeadContactsSerializer, **CONTACT_ERRORS})
+    def post(self, request, company_id, lead_id):
+        """
+        Put a person on the deal: ``contact`` (an existing person of the company) or ``person`` (a new
+        one; a first or last name is required). A seller added to a deal with no primary becomes primary.
+        """
+        body, error = _body(request, LINK_CREATE_FIELDS)
+        if error:
+            return error
+        person = body.get("person")
+        if isinstance(person, dict):
+            unknown = sorted(set(person) - PERSON_CREATE_FIELDS)
+            if unknown:
+                return _error(f"Unknown field(s): {', '.join(f'person.{u}' for u in unknown)}.", "unknown_field",
+                              status.HTTP_400_BAD_REQUEST)
+        serializer = ContactLinkCreateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        data = serializer.validated_data
+        result = contacts.add_contact(
+            Actor.api(request.membership), request.company.pk, effective_permissions(request, request.tenant),
+            lead_id, data["expected_version"], role=data["role"], side=data.get("side", ""),
+            label=data.get("label", ""), contact_id=data.get("contact"),
+            person=dict(data["person"]) if "person" in data else None,
+        )
+        return _contacts_response(result.lead.pk, status.HTTP_201_CREATED)
+
+
+class LeadContactDetailView(_LeadView):
+    permission_required = {"patch": "leads.edit", "delete": "leads.edit"}
+
+    @extend_schema(request=ContactLinkUpdateSerializer, responses={200: LeadContactsSerializer, **CONTACT_ERRORS})
+    def patch(self, request, company_id, lead_id, link_id):
+        """
+        Change this person's role, side or label on this deal, or make them the primary contact
+        (``is_primary: true``; the previous primary keeps their role). Unchanged values change nothing.
+        """
+        body, error = _body(request, LINK_UPDATE_FIELDS)
+        if error:
+            return error
+        serializer = ContactLinkUpdateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_version")
+        if not changes:
+            return _error("Send role, side, label and / or is_primary.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        result = contacts.update_link(Actor.api(request.membership), request.company.pk,
+                                      effective_permissions(request, request.tenant), lead_id, link_id, version, changes)
+        return _contacts_response(result.lead.pk)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("expected_version", OpenApiTypes.INT, required=True)],
+        responses={200: LeadContactsSerializer, **CONTACT_ERRORS},
+    )
+    def delete(self, request, company_id, lead_id, link_id):
+        """Take the person off this deal (?expected_version=N). The person is kept. Not the primary."""
+        serializer = ExpectedVersionSerializer(data=request.query_params)
+        if error := _valid(serializer):
+            return error
+        lead = contacts.remove_link(Actor.api(request.membership), request.company.pk,
+                                    effective_permissions(request, request.tenant), lead_id, link_id,
+                                    serializer.validated_data["expected_version"])
+        return _contacts_response(lead.pk)
+
+
+class LeadContactPersonView(_LeadView):
+    permission_required = {"patch": "leads.edit"}
+
+    @extend_schema(
+        request=PersonUpdateSerializer,
+        responses={200: ContactSerializer, 400: ERROR, 403: ERROR, 404: ERROR, 409: ContactVersionConflictSerializer},
+    )
+    def patch(self, request, company_id, lead_id, link_id):
+        """
+        Edit the shared person (names, organisation, notes, kind) through this deal. The change shows
+        on every deal the person is on; only the person's version changes, never a lead's.
+        """
+        body, error = _body(request, PERSON_UPDATE_FIELDS)
+        if error:
+            return error
+        serializer = PersonUpdateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_contact_version")
+        if not changes:
+            return _error("Send at least one person field.", "invalid_request", status.HTTP_400_BAD_REQUEST)
+        result = contacts.update_person(Actor.api(request.membership), request.company.pk,
+                                        effective_permissions(request, request.tenant), lead_id, link_id, version, changes)
+        person = type(result.contact).objects.prefetch_related("points").get(pk=result.contact.pk)
+        return Response(ContactSerializer(person).data)

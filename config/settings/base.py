@@ -206,6 +206,10 @@ SPECTACULAR_SETTINGS = {
     "ENUM_NAME_OVERRIDES": {
         "EffectEnum": ["grant", "deny"],
         "TimeOffEffectEnum": "apps.availability.constants.TIME_OFF_EFFECTS",
+        # L1b-4a.1: a person's kind and a deal contact's role are now also request fields, so they
+        # appear in several components next to other "kind" / "role" choice sets. Name them.
+        "ContactKindEnum": "apps.contacts.models.ContactKind",
+        "ContactRoleEnum": "apps.leads.constants.CONTACT_ROLES",
     },
 }
 

@@ -24,10 +24,29 @@ SEAT_ROLE_VALUES = tuple(value for value, _ in SEAT_ROLES)
 HOT, WARM, COLD = "hot", "warm", "cold"
 TEMPERATURES = ((HOT, "Hot"), (WARM, "Warm"), (COLD, "Cold"))
 
-# LeadContact.role. Taken from the schema document's example (seller, co-owner, authorized
-# representative); LEO's own role labels are NOT verified.
-SELLER, CO_OWNER, REPRESENTATIVE, OTHER = "seller", "co_owner", "representative", "other"
-CONTACT_ROLES = ((SELLER, "Seller"), (CO_OWNER, "Co-owner"), (REPRESENTATIVE, "Representative"), (OTHER, "Other"))
+# LeadContact.role (L1b-4a.1). The role options LEO shows when a person is put on a deal (LEO observed;
+# fixed, not company-configurable): two from Seller Contacts, eight from the Operation ("Dispo")
+# Database. L1a's co_owner / representative (from the schema document, never LEO) were retired by
+# leads.0003: co_owner -> family, representative -> other.
+SELLER, FAMILY = "seller", "family"
+REALTOR, TITLE, BUYER, ATTORNEY = "realtor", "title", "buyer", "attorney"
+PHOTOGRAPHER, REPAIRS, JV, OTHER = "photographer", "repairs", "jv", "other"
+SELLER_CONTACT_ROLES = ((SELLER, "Seller"), (FAMILY, "Family or friend"))
+DISPO_DATABASE_ROLES = (
+    (REALTOR, "Realtor"), (TITLE, "Title co."), (BUYER, "Buyer"), (ATTORNEY, "Attorney"),
+    (PHOTOGRAPHER, "Photographer"), (REPAIRS, "Repairs"), (JV, "JV partner"), (OTHER, "Other"),
+)
+CONTACT_ROLES = SELLER_CONTACT_ROLES + DISPO_DATABASE_ROLES
+CONTACT_ROLE_VALUES = tuple(value for value, _ in CONTACT_ROLES)
+LEGACY_CONTACT_ROLES = {"co_owner": FAMILY, "representative": OTHER}  # leads.0003 conversion
+
+# LeadContact.side, "Side on this deal" (LEO observed on Realtor and Title co.; the manual also names
+# Attorney). Optional: "" = not set. Only these roles may carry a side.
+BUYER_SIDE, SELLER_SIDE, BOTH_SIDES = "buyer", "seller", "both"
+CONTACT_SIDES = ((BUYER_SIDE, "Buyer side"), (SELLER_SIDE, "Seller side"), (BOTH_SIDES, "Both sides"))
+CONTACT_SIDE_VALUES = tuple(value for value, _ in CONTACT_SIDES)
+ROLES_WITH_SIDE = (REALTOR, TITLE, ATTORNEY)
+LABEL_MAX = 60
 
 # LeadEvent.kind values written in L1a. Later phases add their own; the column is not limited by
 # a database check so that adding a kind needs no migration.
@@ -50,5 +69,12 @@ NOTE_UNPINNED = "note_unpinned"
 NOTE_DELETED = "note_deleted"
 TAG_ADDED = "tag_added"
 TAG_REMOVED = "tag_removed"
+# L1b-4a.1 (identifiers and vocabulary values only: never a name, label text or note text)
+CONTACT_ADDED = "contact_added"
+CONTACT_LINK_UPDATED = "contact_link_updated"
+PRIMARY_CONTACT_CHANGED = "primary_contact_changed"
+CONTACT_REMOVED = "contact_removed"
+CONTACT_UPDATED = "contact_updated"
+CONTACT_ROLE_MIGRATED = "contact_role_migrated"  # written by leads.0003 for each converted legacy role
 
 MONEY_FIELDS = ("asking_price", "last_offer", "arv", "cash_mao", "rehab_estimate", "novation_mao", "list_price")

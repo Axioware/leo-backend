@@ -55,19 +55,23 @@ class ContactPointSerializer(serializers.ModelSerializer):
 
 
 class ContactSerializer(serializers.ModelSerializer):
+    """The shared person. ``version`` is what person-level edits send back as expected_contact_version."""
+
     points = ContactPointSerializer(many=True, read_only=True)
 
     class Meta:
         model = Contact
-        fields = ["id", "kind", "first_name", "last_name", "company_name", "points"]
+        fields = ["id", "version", "kind", "first_name", "last_name", "company_name", "notes", "points"]
 
 
 class LeadContactSerializer(serializers.ModelSerializer):
+    """One person on one deal: the deal-specific role, side, label, primary flag and order."""
+
     contact = ContactSerializer(read_only=True)
 
     class Meta:
         model = LeadContact
-        fields = ["id", "role", "is_primary", "contact"]
+        fields = ["id", "role", "side", "label", "is_primary", "position", "contact"]
 
 
 class PropertySerializer(serializers.ModelSerializer):
@@ -288,3 +292,63 @@ class TagSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tag
         fields = ["id", "name", "color", "usage_count", "created_at", "updated_at"]
+
+
+# --- L1b-4a.1 contacts on a deal ------------------------------------------------------------
+
+
+class LeadContactsSerializer(serializers.Serializer):
+    """The people on a deal and the lead's version (for the next deal-level change)."""
+
+    lead_version = serializers.IntegerField()
+    contacts = LeadContactSerializer(many=True)
+
+
+class _PersonFieldsSerializer(serializers.Serializer):
+    first_name = _StrictCharField(max_length=100, trim_whitespace=True, allow_blank=True, required=False)
+    last_name = _StrictCharField(max_length=100, trim_whitespace=True, allow_blank=True, required=False)
+    company_name = _StrictCharField(max_length=150, trim_whitespace=True, allow_blank=True, required=False)
+    notes = _StrictCharField(max_length=10_000, trim_whitespace=True, allow_blank=True, required=False)
+    kind = serializers.ChoiceField(choices=Contact.Kind.choices, required=False)
+
+
+class PersonCreateSerializer(_PersonFieldsSerializer):
+    """A new person: a first or last name is required (checked by the service: ``name_required``)."""
+
+
+class ContactLinkCreateSerializer(serializers.Serializer):
+    """POST contacts/: ``contact`` (an existing person's id) or ``person`` (a new one), never both."""
+
+    expected_version = serializers.IntegerField(min_value=1)
+    role = serializers.ChoiceField(choices=c.CONTACT_ROLES)
+    side = serializers.ChoiceField(choices=c.CONTACT_SIDES, required=False, allow_blank=True, default="")
+    label = _StrictCharField(max_length=c.LABEL_MAX, trim_whitespace=True, allow_blank=True, required=False, default="")
+    contact = serializers.UUIDField(required=False)
+    person = PersonCreateSerializer(required=False)
+
+    def validate(self, attrs):
+        if ("contact" in attrs) == ("person" in attrs):
+            raise serializers.ValidationError("Send either contact or person.", code="invalid_request")
+        return attrs
+
+
+class ContactLinkUpdateSerializer(serializers.Serializer):
+    """PATCH contacts/{link}/: any of role, side, label, is_primary (true only)."""
+
+    expected_version = serializers.IntegerField(min_value=1)
+    role = serializers.ChoiceField(choices=c.CONTACT_ROLES, required=False)
+    side = serializers.ChoiceField(choices=c.CONTACT_SIDES, required=False, allow_blank=True)
+    label = _StrictCharField(max_length=c.LABEL_MAX, trim_whitespace=True, allow_blank=True, required=False)
+    is_primary = serializers.BooleanField(required=False)
+
+
+class PersonUpdateSerializer(_PersonFieldsSerializer):
+    """PATCH contacts/{link}/person/: any person field; expected_contact_version is the person's version."""
+
+    expected_contact_version = serializers.IntegerField(min_value=1)
+
+
+class ContactVersionConflictSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    current_version = serializers.IntegerField()

@@ -196,7 +196,7 @@ def test_uniqueness(crm):
     other = Contact.objects.create(company=crm["c1"], first_name="Q")
     LeadContact.objects.create(lead=lead, contact=contact, role="seller", is_primary=True)
     refused(UNIQUE, None, lambda: LeadContact.objects.bulk_create(
-        [LeadContact(company=crm["c1"], lead=lead, contact=other, role="co_owner", is_primary=True)]))
+        [LeadContact(company=crm["c1"], lead=lead, contact=other, role="family", is_primary=True)]))
     LeadSeat.objects.create(lead=lead, role="sales", membership=crm["user"])
     refused(UNIQUE, None, lambda: LeadSeat.objects.bulk_create(
         [LeadSeat(company=crm["c1"], lead=lead, role="sales", membership=crm["user2"])]))

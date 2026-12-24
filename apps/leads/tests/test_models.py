@@ -101,3 +101,67 @@ def test_identity_rules_on_events(crm):
         LeadEvent.objects.create(lead=lead, kind="x", source="api")  # api needs an actor
     with pytest.raises(IntegrityError), transaction.atomic():
         LeadEvent.objects.create(lead=lead, kind="x", source="system", actor=crm["admin"])
+
+
+# --- L1b-4a.1: LeadContact roles, sides, labels ---------------------------------------------
+
+
+@pytest.fixture
+def linkable(db):
+    from apps.accounts.models import Company
+    from apps.contacts.models import Contact
+    from apps.leads.models import Lead
+    from apps.pipelines.defaults import ensure_default_boards
+    from apps.pipelines.models import Stage
+
+    company = Company.objects.create(name="Gamma", slug="gamma")
+    ensure_default_boards(company)
+    stage = Stage.objects.filter(board__company=company).select_related("board").first()
+    lead = Lead.objects.create(company=company, number=1, board=stage.board, stage=stage, stage_entered_at="2026-01-01T00:00:00Z")
+    return company, lead, Contact.objects.create(company=company, first_name="Pat")
+
+
+@pytest.mark.parametrize("role", ["co_owner", "representative", "landlord"])
+def test_database_refuses_retired_and_unknown_roles(linkable, role):
+    from django.db import IntegrityError, transaction
+
+    from apps.leads.models import LeadContact
+
+    company, lead, contact = linkable
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LeadContact.objects.create(company=company, lead=lead, contact=contact, role=role)
+
+
+@pytest.mark.parametrize("role,side,ok", [
+    ("realtor", "buyer", True), ("title", "seller", True), ("attorney", "both", True), ("realtor", "", True),
+    ("buyer", "buyer", False), ("seller", "seller", False), ("realtor", "left", False),
+])
+def test_database_limits_side_to_realtor_title_and_attorney(linkable, role, side, ok):
+    from django.db import IntegrityError, transaction
+
+    from apps.leads.models import LeadContact
+
+    company, lead, contact = linkable
+    if ok:
+        LeadContact.objects.create(company=company, lead=lead, contact=contact, role=role, side=side)
+    else:
+        with pytest.raises(IntegrityError), transaction.atomic():
+            LeadContact.objects.create(company=company, lead=lead, contact=contact, role=role, side=side)
+
+
+def test_database_keeps_one_role_per_person_one_primary_and_trimmed_labels(linkable):
+    from django.db import IntegrityError, transaction
+
+    from apps.contacts.models import Contact
+    from apps.leads.models import LeadContact
+
+    company, lead, contact = linkable
+    LeadContact.objects.create(company=company, lead=lead, contact=contact, role="seller", is_primary=True)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LeadContact.objects.create(company=company, lead=lead, contact=contact, role="family")
+    other = Contact.objects.create(company=company, first_name="Robin")
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LeadContact.objects.create(company=company, lead=lead, contact=other, role="family", is_primary=True)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LeadContact.objects.create(company=company, lead=lead, contact=other, role="family", label=" padded ")
+    LeadContact.objects.create(company=company, lead=lead, contact=other, role="seller")  # roles may be shared
