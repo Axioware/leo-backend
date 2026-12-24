@@ -40,5 +40,7 @@ STAGE_CHANGED = "stage_changed"
 LEAD_ARCHIVED = "lead_archived"
 LEAD_UNARCHIVED = "lead_unarchived"
 LEAD_DELETED = "lead_deleted"
+# L1b-2
+SEAT_CLEARED = "seat_cleared"
 
 MONEY_FIELDS = ("asking_price", "last_offer", "arv", "cash_mao", "rehab_estimate", "novation_mao", "list_price")

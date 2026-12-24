@@ -1,5 +1,6 @@
 """
-Stage L1b-1: changing a lead: edit, stage move, archive / unarchive, soft delete.
+Stages L1b-1 and L1b-2: changing a lead: edit, stage move, archive / unarchive, soft delete, and
+assigning / replacing / clearing a seat (L1b-2, at the end).
 
 Every mutation runs ``_locked``: inside one transaction it checks the permission, finds the lead
 through ``scope.get_visible_lead`` (the one visibility rule; out of scope, deleted or another
@@ -27,8 +28,8 @@ from apps.pipelines.models import Stage
 from apps.pipelines.services import visible_boards
 
 from . import constants as c
-from . import gates, scope
-from .models import Lead, LeadEvent, LeadStageHistory
+from . import gates, scope, seats
+from .models import Lead, LeadEvent, LeadSeat, LeadStageHistory
 
 EDIT, DELETE = "leads.edit", "leads.delete"
 EDITABLE_FIELDS = ("temperature", *c.MONEY_FIELDS, "vendor", "source")
@@ -46,16 +47,20 @@ class Result:
     changed: bool
 
 
-def _locked(actor, company_id, effective, lead_id, expected_version, permission):
-    if not effective.allows(permission):
-        raise AccessDenied("not_authorized", "You cannot change this lead.")
-    lead = scope.get_visible_lead(
+def _lock_visible(actor, company_id, effective, lead_id):
+    return scope.get_visible_lead(
         company_id, actor.membership_id, scope.scope_of(effective), lead_id,
         # The lead row alone, with no joins: under READ COMMITTED a waiter re-checks the row after the
         # holder commits, and a join to board / stage would be re-checked against the OLD stage row,
         # turning a lead moved meanwhile into lead_not_found instead of version_conflict.
         prepare=lambda leads: leads.select_for_update(no_key=True, of=("self",)),
     )
+
+
+def _locked(actor, company_id, effective, lead_id, expected_version, permission):
+    if not effective.allows(permission):
+        raise AccessDenied("not_authorized", "You cannot change this lead.")
+    lead = _lock_visible(actor, company_id, effective, lead_id)
     if lead.version != expected_version:
         raise VersionConflict(lead.version)
     return lead
@@ -200,4 +205,65 @@ def delete_lead(actor, company_id, effective, lead_id, expected_version):
         lead.deleted_at = timezone.now()
         _save(lead, ["deleted_at"])
         _event(lead, actor, c.LEAD_DELETED)
+        return Result(lead, True)
+
+
+# --- seats (L1b-2) --------------------------------------------------------------------------
+
+
+def _seat_locked(actor, company_id, effective, lead_id, expected_version, role, context):
+    """
+    The security-sensitive order for a seat change, inside the caller's transaction:
+
+      1. resolve the lead through ``scope`` (invisible / deleted / other company: lead_not_found);
+      2. ``seats.authorize``: the policy (Admins only, for now); a refused actor never reaches the
+         version comparison, so it cannot learn the current version;
+      3. lock the lead row (no joins), re-resolving it through ``scope``;
+      4. ``seats.reauthorize``: company row FOR SHARE, actor re-read (demoted / removed meanwhile);
+      5. compare ``expected_version``.
+
+    The holder is validated and locked by the caller afterwards (step 6).
+    """
+    lead = scope.get_visible_lead(company_id, actor.membership_id, scope.scope_of(effective), lead_id)
+    seats.authorize(actor.membership_id, effective, role=role, context=context, lead=lead)
+    lead = _lock_visible(actor, company_id, effective, lead_id)
+    seats.reauthorize(company_id, actor.membership_id, role=role, context=context)
+    if lead.version != expected_version:
+        raise VersionConflict(lead.version)
+    return lead
+
+
+@retry_on_deadlock
+def assign_seat(actor, company_id, effective, lead_id, expected_version, role, membership_id):
+    """Put ``membership_id`` in the lead's ``role`` seat (assign or replace). Same holder: no-op."""
+    with transaction.atomic():
+        lead = _seat_locked(actor, company_id, effective, lead_id, expected_version, role, seats.ASSIGN)
+        holder = seats.seat_holder(company_id, membership_id, lock=True)
+        # Seat rows are only written under their lead's lock, so this read is stable.
+        seat = LeadSeat.objects.filter(lead=lead, role=role).first()
+        if seat is not None and seat.membership_id == holder.pk:
+            return Result(lead, False)
+        previous = seat.membership_id if seat is not None else None
+        if seat is None:
+            LeadSeat.objects.create(company_id=company_id, lead=lead, role=role, membership=holder)
+        else:
+            seat.membership, seat.assigned_at = holder, timezone.now()
+            seat.save(update_fields=["membership", "assigned_at"])
+        _save(lead, [])
+        _event(lead, actor, c.SEAT_ASSIGNED, role=role, membership=str(holder.pk), previous=_text(previous))
+        return Result(lead, True)
+
+
+@retry_on_deadlock
+def clear_seat(actor, company_id, effective, lead_id, expected_version, role):
+    """Empty the lead's ``role`` seat. Already empty: no-op."""
+    with transaction.atomic():
+        lead = _seat_locked(actor, company_id, effective, lead_id, expected_version, role, seats.CLEAR)
+        seat = LeadSeat.objects.filter(lead=lead, role=role).first()
+        if seat is None:
+            return Result(lead, False)
+        previous = seat.membership_id
+        seat.delete()
+        _save(lead, [])
+        _event(lead, actor, c.SEAT_CLEARED, role=role, previous=str(previous))
         return Result(lead, True)

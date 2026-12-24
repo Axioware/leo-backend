@@ -1,5 +1,5 @@
 """
-Stages L1a and L1b-1: lead endpoints, under /api/v1/companies/{company_id}/.
+Stages L1a, L1b-1 and L1b-2: lead endpoints, under /api/v1/companies/{company_id}/.
 
   GET  leads/             leads.view    the leads the member may see (``scope``), filtered, paginated
   POST leads/             leads.create  a new lead (``services.create_lead``), or the add-property
@@ -11,6 +11,8 @@ Stages L1a and L1b-1: lead endpoints, under /api/v1/companies/{company_id}/.
   POST leads/{lead_id}/archive/    leads.edit   archive (no-op if archived)
   POST leads/{lead_id}/unarchive/  leads.edit   unarchive (no-op if not archived)
   GET  leads/{lead_id}/activity/   leads.view   events and stage history, newest first, paginated
+  PUT  leads/{lead_id}/seats/{role}/                     Admin   assign / replace a seat (L1b-2)
+  DELETE leads/{lead_id}/seats/{role}/?expected_version=N  Admin   clear a seat (L1b-2)
 
 Visibility comes from ``scope`` only: an out-of-scope, deleted or other company's lead is 404
 ``lead_not_found``, and list filters and search run inside the visible set, so they cannot reveal
@@ -47,7 +49,7 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 
 from apps.access.actors import Actor
-from apps.access.drf_permissions import effective_permissions
+from apps.access.drf_permissions import MEMBER_ONLY, effective_permissions
 from apps.access.drf_views import CompanyAPIView
 from apps.access.exceptions import AccessDenied, AccessValidationError
 from apps.access.views import ERROR
@@ -68,6 +70,7 @@ from .serializers import (
     LeadMoveSerializer,
     LeadUpdateSerializer,
     MoveBlockedSerializer,
+    SeatAssignSerializer,
     VersionConflictSerializer,
 )
 from .services import DuplicatePhone, NewLead, create_lead
@@ -361,3 +364,45 @@ class LeadActivityView(_LeadView):
         paginator = PageNumberPagination()
         page = paginator.paginate_queryset(timeline.activity(lead), request, view=self)
         return paginator.get_paginated_response(timeline.render(page))
+
+
+SEAT_FIELDS = set(SeatAssignSerializer().fields)
+
+
+class LeadSeatView(_LeadView):
+    """
+    L1b-2. Any member reaches the service, which applies the seat policy (``seats.authorize``:
+    Admins only, for now) AFTER resolving the lead's visibility and BEFORE comparing versions, so a
+    refused actor never sees the current version.
+    """
+
+    permission_required = MEMBER_ONLY
+
+    @extend_schema(request=SeatAssignSerializer, responses={200: LeadDetailSerializer, **MUTATION_ERRORS})
+    def put(self, request, company_id, lead_id, role):
+        """Assign or replace the holder of a seat (sales, operations, tc, underwriter, manager)."""
+        body, error = _body(request, SEAT_FIELDS)
+        if error:
+            return error
+        serializer = SeatAssignSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        data = serializer.validated_data
+        editing.assign_seat(Actor.api(request.membership), request.company.pk,
+                            effective_permissions(request, request.tenant), lead_id,
+                            data["expected_version"], role, data["membership"])
+        return _detail_response(lead_id)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("expected_version", OpenApiTypes.INT, required=True)],
+        responses={200: LeadDetailSerializer, **MUTATION_ERRORS},
+    )
+    def delete(self, request, company_id, lead_id, role):
+        """Clear a seat (?expected_version=N). An empty seat: no change."""
+        serializer = ExpectedVersionSerializer(data=request.query_params)
+        if error := _valid(serializer):
+            return error
+        editing.clear_seat(Actor.api(request.membership), request.company.pk,
+                           effective_permissions(request, request.tenant), lead_id,
+                           serializer.validated_data["expected_version"], role)
+        return _detail_response(lead_id)

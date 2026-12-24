@@ -225,3 +225,13 @@ class ActivityItemSerializer(serializers.Serializer):
     source = serializers.CharField()
     actor = _ActorSerializer(allow_null=True)
     data = serializers.DictField()
+
+
+# --- L1b-2 seats ----------------------------------------------------------------------------
+
+
+class SeatAssignSerializer(serializers.Serializer):
+    """PUT seats/{role}/: who takes the seat. The member is validated by the seat policy."""
+
+    expected_version = serializers.IntegerField(min_value=1)
+    membership = serializers.UUIDField()
