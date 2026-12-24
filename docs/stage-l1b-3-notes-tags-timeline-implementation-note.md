@@ -1,6 +1,7 @@
-# Stage L1b-3 — Lead notes, company tags and timeline integration (implemented, uncommitted)
+# Stage L1b-3 — Lead notes, company tags and timeline integration (implemented and committed)
 
-Status: implemented and tested; not committed; **no migration**; nothing applied to `leo_crm_dev`.
+Status: L1b-3 implemented, tested and committed locally (`e351118`); L1b-3.1 hardening (section 11)
+implemented and tested, uncommitted; **no migration**; nothing applied to `leo_crm_dev`.
 PostgreSQL tests ran on `leo_crm_test` only. Builds on L1a (`1f867bb`), L1b-1 (`40bea4d`) and
 L1b-2 (`d113cce`).
 
@@ -192,3 +193,85 @@ deadlocks or errors. Connections only to `leo_crm_test:5433` (plus the server's 
 maintenance database on 5433 for the existence check); never port 5432 or `leo_crm_dev`. Identity
 after the run unchanged: `leo_crm_test`, 18.6, OID 16689, 52 migrations, 51 tables, no other
 backends.
+
+## 11. L1b-3.1 — notes and tags hardening
+
+Follow-up to three observations of the L1b-3 final audit. No migration, model, index, permission or
+API-shape change. All three items are **implementation decisions / defect fixes**, not LEO evidence:
+LEO's documents say nothing about stale-permission handling or Unicode tag names.
+
+Files: `apps/leads/notes.py`, `apps/leads/tags.py`, `tests/test_notes.py` (+8 test items, 39),
+`tests/test_tags.py` (+5, 43), `tests/pg/test_pg_leads_notes_tags.py` (+11, 24), this note.
+
+### 11.1 Combined body + pinned by a non-author
+
+Already correct (the author-or-Admin check runs before any field changes); now pinned by a test: a
+User's `PATCH {body, pinned}` on another member's note is 403 `not_note_author` and changes nothing
+(body, pinned, `updated_at`, no events); the same request from an Admin writes `note_edited` and
+`note_pinned`.
+
+### 11.2 Admin authority re-checked under lock
+
+Before: the Admin override for editing / deleting another member's note used the permissions loaded
+at the start of the request, so an Admin demoted or removed (committed) before the note lock could
+still make one such change.
+
+Now (`notes._may_rewrite` / `_still_admin`), with the lead and note already locked:
+1. the note's author: allowed, no further lock (unchanged; approved);
+2. a request-time Admin: lock the company row `FOR SHARE` (the L1b-2 `seats._share_lock`), re-read the
+   actor: same company, `active`, active account, still `admin`; otherwise 403 `not_note_author`;
+3. anyone else: 403 `not_note_author`.
+Pin-only changes keep the request-time `leads.edit` check (as L1b-1 lead edits).
+
+Null-author safeguard (defensive authorization correction): a note whose `author_id` is null is
+never treated as authored by an actor whose membership is also null (`_may_rewrite` requires a
+non-null author). So a system actor cannot pass the author check by "matching" an authorless note
+and bypass the author / Admin distinction. API actors always have a membership, so normal API
+behaviour is unchanged.
+
+Lock order: lead → note → company (`FOR SHARE`), matching seat changes (lead → company). Access-level
+changes and member removal lock the company row `FOR NO KEY UPDATE` first, then memberships, and
+never leads or notes: no cycle. Two `FOR SHARE` holders do not conflict.
+
+Observed on PostgreSQL (documented, pre-existing, not changed): an access change locks the target's
+membership row `FOR UPDATE`; any write that records that member as the actor (here the note's
+`LeadEvent`, through its `actor_id` foreign key's `KEY SHARE` check) waits for it. So an author
+editing their own note while their own demotion is in flight waits at the event insert — not on
+the company row — and then completes. This holds for every lead write since L1a.
+
+### 11.3 Unicode case-equivalent tag names
+
+Before: the duplicate pre-check used `iexact` (PostgreSQL `UPPER()`), the unique index `Lower(name)`.
+For "Straße" / "STRAẞE" and "kelvin" / "KELVIN" (U+212A) they disagree; the index refused the row and
+the error escaped as HTTP 500 (confirmed on `leo_crm_test`: the old pre-check would not have seen
+either clash).
+
+Now (`tags._name_taken`, `_violates_name_unique`):
+- the pre-check compares `Lower(name)` with `Lower(<input>)` — the index's own expression — scoped
+  to the company, excluding the tag being renamed;
+- `_save_tag` maps an `IntegrityError` to 409 `tag_name_taken` only when the violated constraint is
+  `leads_tag_company_name_unique` (PostgreSQL: the driver's `diag.constraint_name`; SQLite: its
+  "UNIQUE constraint failed: index '<name>'" message); any other integrity error is re-raised.
+The case-insensitive rule and the index are unchanged.
+
+### 11.4 Tests and results
+
+SQLite: notes 39, tags 43 (all passed); new items: combined PATCH; stale Admin edit refused
+(demoted / removed / account disabled); stale Admin delete refused; current Admin allowed; author
+path with stale permissions allowed; pin-only not re-checked; create and rename reaching the index
+→ 409; unrelated integrity error propagates; constraint recognition; `_name_taken` scoping.
+
+PostgreSQL (`leo_crm_test`, preflight before each run): 24 tests, 0 skipped (the database's
+`LOWER()` folds both Unicode pairs); new: committed demotion refuses a waiting Admin edit (blocked on
+`accounts_company`); a demotion waits for a held Admin edit; a committed removal refuses a waiting
+Admin deletion; an author takes no company lock; an author during their own demotion waits only at
+the event insert; Unicode create / rename / constraint-name fallback (2 pairs each). First run: 1
+failure in a new test whose expectation ("does not block at all") was wrong — it blocked on the
+membership row as described in 11.2; the test was split into the two above. Then 10 consecutive clean
+runs (24 passed each, identity preflight before every run).
+
+Full suites (final code): SQLite **3,128 passed, 605 skipped**; PostgreSQL **605 passed, 0 failed,
+0 skipped**, connections only to `leo_crm_test:5433` (plus the `postgres` maintenance database on
+5433); identity after: 18.6, OID 16689, 52 migrations, 51 tables, no other backends. Static checks
+clean (`check`, `makemigrations --check`, `spectacular --validate --fail-on-warn`, `pip check`,
+`git diff --check`).

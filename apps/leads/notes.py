@@ -18,6 +18,15 @@ writes to one note are serialised. Notes carry no version: two edits of the same
 turn and the last one wins; each successful change writes its own event. Notes never change the
 lead's ``version`` (they are not part of the lead card a stale ``expected_version`` protects).
 
+Admin re-check (L1b-3.1): changing the text of, or deleting, ANOTHER member's note rests on the
+actor being an Admin. That is re-checked under lock: after the lead and note locks, the company row
+is locked FOR SHARE and the actor's membership is re-read (same company, active, active account,
+still Admin), so a demotion or removal committed before it — or waiting on it — is honoured
+(``not_note_author``). Access-level changes and member removal lock the company row FOR NO KEY
+UPDATE first and never lock leads or notes, so the order lead -> note -> company forms no cycle
+(the same order as L1b-2 seat changes: lead -> company). The author path and pinning keep the
+request-time check (as L1b-1 lead edits do) and take no company lock.
+
 Events (append-only ``LeadEvent``; identifiers only, never the note text):
   note_added {note, pinned}, note_edited {note}, note_pinned {note}, note_unpinned {note}, note_deleted {note}
 """
@@ -27,10 +36,12 @@ from django.utils import timezone
 
 from apps.access.exceptions import AccessDenied, AccessValidationError
 from apps.access.registry import ADMIN
+from apps.accounts.models import Company, CompanyMembership
 from apps.common.retry import retry_on_deadlock
 
 from . import constants as c
 from . import scope
+from .seats import _share_lock
 from .editing import EDIT, _event, _lock_visible
 from .models import LeadNote
 
@@ -52,9 +63,26 @@ def _require_edit(effective):
         raise AccessDenied("not_authorized", "You cannot change notes on this lead.")
 
 
-def _may_rewrite(actor, effective, note):
-    """The one rule for changing a note's text or deleting it: its author, or an Admin."""
-    return note.author_id == actor.membership_id or effective.access_level == ADMIN
+def _still_admin(company_id, membership_id):
+    """Under the lead and note locks: company row FOR SHARE, then the actor re-read from the database."""
+    _share_lock(Company, company_id)
+    return CompanyMembership.objects.filter(
+        pk=membership_id, company_id=company_id, status=CompanyMembership.Status.ACTIVE,
+        user__is_active=True, access_level=ADMIN,
+    ).exists()
+
+
+def _may_rewrite(actor, effective, note, company_id):
+    """
+    The one rule for changing a note's text or deleting it: its author, or an Admin. Call it with
+    the lead and note locked. The author path takes no further lock; the Admin path is re-checked
+    under the company lock (a stale request-time Admin is refused).
+    """
+    if note.author_id is not None and note.author_id == actor.membership_id:
+        return True
+    if effective.access_level != ADMIN:
+        return False
+    return _still_admin(company_id, actor.membership_id)
 
 
 def _locked_note(actor, company_id, effective, lead_id, note_id):
@@ -90,7 +118,7 @@ def update_note(actor, company_id, effective, lead_id, note_id, changes):
     _require_edit(effective)
     with transaction.atomic():
         lead, note = _locked_note(actor, company_id, effective, lead_id, note_id)
-        if "body" in changes and not _may_rewrite(actor, effective, note):
+        if "body" in changes and not _may_rewrite(actor, effective, note, company_id):
             raise AccessDenied("not_note_author", "Only the note's author or an Admin can change its text.")
         kinds, fields = [], []
         if "body" in changes and changes["body"] != note.body:
@@ -115,7 +143,7 @@ def delete_note(actor, company_id, effective, lead_id, note_id):
     _require_edit(effective)
     with transaction.atomic():
         lead, note = _locked_note(actor, company_id, effective, lead_id, note_id)
-        if not _may_rewrite(actor, effective, note):
+        if not _may_rewrite(actor, effective, note, company_id):
             raise AccessDenied("not_note_author", "Only the note's author or an Admin can delete it.")
         note.deleted_at = timezone.now()
         note.save(update_fields=["deleted_at", "updated_at"])

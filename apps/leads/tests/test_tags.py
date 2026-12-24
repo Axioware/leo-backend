@@ -335,3 +335,67 @@ def test_tag_filter_validation(lead):
     assert res.status_code == 400 and res.json()["code"] == "invalid_filter"
     many = "&".join(f"tag={s['tag'].pk}" for _ in range(21))
     assert api(s, "admin").get(f"{leads_url(s)}?{many}").json()["code"] == "invalid_filter"
+
+
+# --- L1b-3.1: duplicate names decided by the database's own Lower() index -----------------------
+
+
+def test_create_reports_409_when_only_the_unique_index_catches_the_duplicate(lead, monkeypatch):
+    s = lead
+    monkeypatch.setattr(tags, "_name_taken", lambda *a, **k: False)
+    res = create(s, "admin", "PROBATE")
+    assert res.status_code == 409 and res.json()["code"] == "tag_name_taken"
+    assert Tag.objects.filter(company=s["c1"]).count() == 1
+
+
+def test_rename_reports_409_when_only_the_unique_index_catches_the_duplicate(lead, monkeypatch):
+    s = lead
+    vacant = Tag.objects.create(company=s["c1"], name="Vacant")
+    monkeypatch.setattr(tags, "_name_taken", lambda *a, **k: False)
+    res = api(s, "admin").patch(tag_url(s, vacant.pk), {"name": "probate"}, format="json")
+    assert res.status_code == 409 and res.json()["code"] == "tag_name_taken"
+    assert Tag.objects.get(pk=vacant.pk).name == "Vacant"
+
+
+def test_an_unrelated_integrity_error_is_not_reported_as_a_duplicate_name(lead, monkeypatch):
+    from django.db import IntegrityError
+
+    from apps.access.actors import Actor
+    from apps.access.resolver import get_effective
+
+    s = lead
+
+    def broken_save(self, *args, **kwargs):
+        raise IntegrityError("CHECK constraint failed: leads_tag_name_trimmed")
+
+    monkeypatch.setattr(Tag, "save", broken_save)
+    with pytest.raises(IntegrityError) as caught:
+        tags.create_tag(Actor.api(s["admin"]), s["c1"].pk, get_effective(s["admin"]), "Fresh")
+    assert not isinstance(caught.value, tags.TagNameTaken)
+
+
+def test_only_the_name_constraint_is_recognised():
+    from django.db import IntegrityError
+
+    def pg_error(constraint):
+        error = IntegrityError("duplicate key")
+        cause = type("Cause", (Exception,), {})()
+        cause.diag = type("Diag", (), {"constraint_name": constraint})()
+        error.__cause__ = cause
+        return error
+
+    assert tags._violates_name_unique(pg_error("leads_tag_company_name_unique"))
+    assert not tags._violates_name_unique(pg_error("leads_tag_company_id_unique"))
+    assert not tags._violates_name_unique(pg_error("leads_tag_name_trimmed"))
+    assert tags._violates_name_unique(IntegrityError("UNIQUE constraint failed: index 'leads_tag_company_name_unique'"))
+    assert not tags._violates_name_unique(IntegrityError("UNIQUE constraint failed: leads_tag.id"))
+
+
+def test_name_taken_uses_the_index_expression_and_excludes_the_renamed_tag(lead):
+    s = lead
+    assert tags._name_taken(s["c1"].pk, "PROBATE")
+    assert not tags._name_taken(s["c1"].pk, "PROBATE", exclude_pk=s["tag"].pk)
+    assert not tags._name_taken(s["c1"].pk, "Vacant")
+    assert tags._name_taken(s["c2"].pk, "probate")  # c2's own Probate
+    Tag.objects.filter(company=s["c2"]).delete()
+    assert not tags._name_taken(s["c2"].pk, "probate")  # never another company's

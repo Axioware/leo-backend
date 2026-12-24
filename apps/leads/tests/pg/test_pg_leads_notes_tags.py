@@ -297,3 +297,187 @@ def test_the_timeline_union_with_notes_runs_on_postgresql(lead):
     others = [i for i in items if i["type"] != "note"]
     assert all(i["data"] is not None for i in others)
     assert {"stage_entered", "lead_created", "note_added", "note_deleted"} <= {i["kind"] for i in others}
+
+
+# --- L1b-3.1: the Admin path of note text / deletion is re-checked under the company lock ------
+
+
+def _admin2_note_setup(s):
+    """A note written by the first Admin; ``admin2`` (an Admin too) will act on it."""
+    return notes.add_note(Actor.api(s["admin"]), s["c1"].pk, get_effective(s["admin"]), s["lead"].pk, "admin's")
+
+
+def demote(s, target, who="admin"):
+    member = s[who]
+    from apps.access import services as access_services
+
+    return lambda: access_services.change_member_access_level(Actor.api(member), member.company_id, s[target].pk, "user")
+
+
+def stale(s, who, func, *args):
+    """``func`` with permissions loaded NOW (in the test thread), before the race: a stale Admin."""
+    member = s[who]
+    actor, effective = Actor.api(member), get_effective(member)
+    return lambda: func(actor, member.company_id, effective, *args)
+
+
+def test_a_committed_demotion_refuses_a_waiting_admin_note_edit(harness, lead):
+    s = lead
+    note = _admin2_note_setup(s)
+    edit = stale(s, "admin2", notes.update_note, s["lead"].pk, note.pk, {"body": "stale edit"})
+    holder, gate = hold(harness, "demotion", demote(s, "admin2"))
+    waiter = harness.start("edit", edit)
+    blocked_on(harness, waiter, holder, '"accounts_company"')
+    gate.open()
+    holder.result()
+    error = waiter.failure()
+    settled(harness)
+    assert getattr(error, "code", None) == "not_note_author"
+    assert LeadNote.objects.get(pk=note.pk).body == "admin's"
+    assert not LeadEvent.objects.filter(lead=s["lead"], kind="note_edited").exists()
+    evidence("demotion first: the Admin note edit waited on the company row, then not_note_author")
+
+
+def test_a_demotion_waits_for_a_held_admin_note_edit(harness, lead):
+    s = lead
+    from apps.accounts.models import CompanyMembership
+
+    note = _admin2_note_setup(s)
+    holder, gate = hold(harness, "edit", stale(s, "admin2", notes.update_note, s["lead"].pk, note.pk, {"body": "by admin2"}))
+    waiter = harness.start("demotion", demote(s, "admin2"))
+    blocked_on(harness, waiter, holder, '"accounts_company"')
+    gate.open()
+    holder.result()
+    waiter.result()
+    settled(harness)
+    assert LeadNote.objects.get(pk=note.pk).body == "by admin2"
+    assert CompanyMembership.objects.get(pk=s["admin2"].pk).access_level == "user"
+    evidence("edit first: the demotion waited on the company row until the edit committed")
+
+
+def test_a_committed_removal_refuses_a_waiting_admin_note_deletion(harness, lead):
+    s = lead
+    from apps.accounts.models import CompanyMembership
+    from apps.members.tests.pg.support import expected_version, remove
+
+    note = _admin2_note_setup(s)
+    plan = expected_version(s, "admin2")
+    deletion = stale(s, "admin2", notes.delete_note, s["lead"].pk, note.pk)
+    holder, gate = hold(harness, "removal", remove(s, "admin2", expected=plan))
+    waiter = harness.start("deletion", deletion)
+    blocked_on(harness, waiter, holder, '"accounts_company"')
+    gate.open()
+    holder.result()
+    error = waiter.failure()
+    settled(harness)
+    assert getattr(error, "code", None) == "not_note_author"
+    assert CompanyMembership.objects.get(pk=s["admin2"].pk).status == "removed"
+    assert LeadNote.objects.get(pk=note.pk).deleted_at is None
+
+
+def test_an_author_editing_their_own_note_takes_no_company_lock(harness, lead):
+    """A transaction holding ONLY the company row (as access changes take first) does not stop it."""
+    s = lead
+    from apps.accounts.models import Company
+
+    own = notes.add_note(Actor.api(s["admin2"]), s["c1"].pk, get_effective(s["admin2"]), s["lead"].pk, "mine")
+    edit = stale(s, "admin2", notes.update_note, s["lead"].pk, own.pk, {"body": "still mine"})
+    company_lock = lambda: Company.objects.select_for_update(no_key=True).get(pk=s["c1"].pk)  # noqa: E731
+    holder, gate = hold(harness, "company lock", company_lock)
+    waiter = harness.start("author edit", edit)
+    assert harness.blocked_or_done(waiter, holder) == "done"
+    assert waiter.result().body == "still mine"
+    gate.open()
+    holder.result()
+    settled(harness)
+    evidence("author path: finished while another transaction held the company row FOR NO KEY UPDATE")
+
+
+def test_an_author_whose_own_demotion_is_in_flight_waits_only_on_their_membership_row(harness, lead):
+    """
+    The demotion locks the author's membership row FOR UPDATE; the edit's LeadEvent (actor = the
+    author) needs FOR KEY SHARE on it for its foreign key, so it waits there — at the event insert,
+    not on the company row — and then completes (author path: no re-check). Pre-existing for every
+    write that records a member as actor; no cycle, since access changes never lock leads or notes.
+    """
+    s = lead
+    own = notes.add_note(Actor.api(s["admin2"]), s["c1"].pk, get_effective(s["admin2"]), s["lead"].pk, "mine")
+    edit = stale(s, "admin2", notes.update_note, s["lead"].pk, own.pk, {"body": "still mine"})
+    holder, gate = hold(harness, "demotion", demote(s, "admin2"))
+    waiter = harness.start("author edit", edit)
+    harness.wait_blocked(waiter, holder)
+    query = harness.waiting_query(waiter)
+    assert 'INSERT INTO "leads_leadevent"' in query and "accounts_company" not in query, query
+    gate.open()
+    holder.result()
+    assert waiter.result().body == "still mine"
+    settled(harness)
+    evidence("author during own demotion: waited at the LeadEvent insert (membership FK), then completed")
+
+
+# --- L1b-3.1: Unicode case-equivalent tag names --------------------------------------------------
+
+
+def _folds(expression):
+    return sql(f"SELECT {expression}")[0][0]
+
+
+def _tags_url(s):
+    from django.urls import reverse
+
+    return reverse("tag-list", kwargs={"company_id": s["c1"].pk})
+
+
+def _api(s, who):
+    from apps.leads.tests.conftest import api
+
+    return api(s, who)
+
+
+UNICODE_CASES = [
+    # (existing name, case-equivalent new name, capability check SQL)
+    pytest.param("Straße", "STRAẞE", "lower('ẞ') = lower('ß')", id="sharp-s"),
+    pytest.param("kelvin", "\u212aELVIN", "lower(chr(8490)) = 'k'", id="kelvin-sign"),
+]
+
+
+def _supported(check):
+    if not _folds(check):
+        pytest.skip(f"this database's LOWER() does not make the pair equal ({check} is false)")
+
+
+@pytest.mark.parametrize("existing, clash, check", UNICODE_CASES)
+def test_unicode_case_equivalent_create_is_409(lead, existing, clash, check):
+    s = lead
+    _supported(check)
+    Tag.objects.create(company=s["c1"], name=existing)
+    iexact_sees_it = Tag.objects.filter(company=s["c1"], name__iexact=clash).exists()
+    res = _api(s, "admin").post(_tags_url(s), {"name": clash}, format="json")
+    assert res.status_code == 409 and res.json()["code"] == "tag_name_taken"
+    assert Tag.objects.filter(company=s["c1"], name__in=[existing, clash]).count() == 1
+    evidence(f"{existing!r} vs {clash!r}: 409; the old iexact pre-check would have seen it: {iexact_sees_it}")
+
+
+@pytest.mark.parametrize("existing, clash, check", UNICODE_CASES)
+def test_unicode_case_equivalent_rename_is_409(lead, existing, clash, check):
+    from django.urls import reverse
+
+    s = lead
+    _supported(check)
+    Tag.objects.create(company=s["c1"], name=existing)
+    url = reverse("tag-detail", kwargs={"company_id": s["c1"].pk, "tag_id": s["tag"].pk})
+    res = _api(s, "admin").patch(url, {"name": clash}, format="json")
+    assert res.status_code == 409 and res.json()["code"] == "tag_name_taken"
+    assert Tag.objects.get(pk=s["tag"].pk).name == "Probate"
+
+
+@pytest.mark.parametrize("existing, clash, check", UNICODE_CASES)
+def test_unicode_duplicate_reaching_the_index_is_409_via_the_constraint_name(lead, monkeypatch, existing, clash, check):
+    """With the pre-check bypassed, PostgreSQL's reported constraint name alone yields 409."""
+    s = lead
+    _supported(check)
+    Tag.objects.create(company=s["c1"], name=existing)
+    monkeypatch.setattr(tags, "_name_taken", lambda *a, **k: False)
+    res = _api(s, "admin").post(_tags_url(s), {"name": clash}, format="json")
+    assert res.status_code == 409 and res.json()["code"] == "tag_name_taken"
+    assert Tag.objects.filter(company=s["c1"], name=clash).count() == 0

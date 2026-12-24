@@ -310,3 +310,104 @@ def test_another_user_cannot_change_a_users_note(lead):
     assert api(s, "user").delete(note_url(s, lead_id, note["id"])).json()["code"] == "not_note_author"
     assert patch(s, "user", lead_id, note["id"], pinned=True).status_code == 200
     assert patch(s, "user2", lead_id, note["id"], body="edited").status_code == 200
+
+
+# --- L1b-3.1 ----------------------------------------------------------------------------------
+
+
+def _note_events(lead_id):
+    return LeadEvent.objects.filter(lead_id=lead_id, kind__startswith="note_").count()
+
+
+def test_a_non_author_cannot_combine_body_and_pinned(lead):
+    s = lead
+    lead_id = s["lead"]["id"]
+    note = add(s, "admin", lead_id, "admin's").json()
+    before = LeadNote.objects.values("body", "pinned", "updated_at").get(pk=note["id"])
+    events = _note_events(lead_id)
+    res = patch(s, "user", lead_id, note["id"], body="hijack", pinned=True)
+    assert res.status_code == 403 and res.json()["code"] == "not_note_author"
+    assert LeadNote.objects.values("body", "pinned", "updated_at").get(pk=note["id"]) == before
+    assert _note_events(lead_id) == events
+    # An Admin's equivalent combined change succeeds (here a second Admin on the first's note).
+    s["admin2"] = s["member"](s["c1"], "admin2@example.com", "admin")
+    res = patch(s, "admin2", lead_id, note["id"], body="edited", pinned=True)
+    assert res.status_code == 200 and res.json()["body"] == "edited" and res.json()["pinned"] is True
+    assert kinds(lead_id)[-2:] == ["note_edited", "note_pinned"]
+
+
+def _stale_admin(s):
+    """An Admin's permissions loaded, then the Admin demoted in the database (a committed demotion)."""
+    from apps.access.actors import Actor
+    from apps.access.resolver import get_effective
+    from apps.accounts.models import CompanyMembership
+
+    s["admin2"] = s["member"](s["c1"], "admin2@example.com", "admin")
+    actor, effective = Actor.api(s["admin2"]), get_effective(s["admin2"])
+    return actor, effective, CompanyMembership
+
+
+@pytest.mark.parametrize("how", ["demoted", "removed", "account_disabled"])
+def test_stale_admin_permissions_do_not_authorize_editing_another_members_note(lead, how):
+    from apps.access.exceptions import AccessDenied
+
+    s = lead
+    lead_id = s["lead"]["id"]
+    note = add(s, "user", lead_id, "user's").json()
+    actor, effective, Membership = _stale_admin(s)
+    if how == "demoted":
+        Membership.objects.filter(pk=s["admin2"].pk).update(access_level="user")
+    elif how == "removed":
+        Membership.objects.filter(pk=s["admin2"].pk).update(status="removed")
+    else:
+        type(s["admin2"].user).objects.filter(pk=s["admin2"].user_id).update(is_active=False)
+    events = _note_events(lead_id)
+    with pytest.raises(AccessDenied) as caught:
+        notes.update_note(actor, s["c1"].pk, effective, lead_id, note["id"], {"body": "stale"})
+    assert caught.value.code == "not_note_author"
+    assert LeadNote.objects.get(pk=note["id"]).body == "user's" and _note_events(lead_id) == events
+
+
+def test_stale_admin_permissions_do_not_authorize_deleting_another_members_note(lead):
+    from apps.access.exceptions import AccessDenied
+
+    s = lead
+    lead_id = s["lead"]["id"]
+    note = add(s, "user", lead_id, "user's").json()
+    actor, effective, Membership = _stale_admin(s)
+    Membership.objects.filter(pk=s["admin2"].pk).update(access_level="user")
+    with pytest.raises(AccessDenied) as caught:
+        notes.delete_note(actor, s["c1"].pk, effective, lead_id, note["id"])
+    assert caught.value.code == "not_note_author"
+    assert LeadNote.objects.get(pk=note["id"]).deleted_at is None
+
+
+def test_a_current_admin_still_edits_and_deletes_another_members_note(lead):
+    s = lead
+    lead_id = s["lead"]["id"]
+    note = add(s, "user", lead_id, "user's").json()
+    actor, effective, _ = _stale_admin(s)
+    assert notes.update_note(actor, s["c1"].pk, effective, lead_id, note["id"], {"body": "fixed"}).body == "fixed"
+    notes.delete_note(actor, s["c1"].pk, effective, lead_id, note["id"])
+    assert LeadNote.objects.get(pk=note["id"]).deleted_at is not None
+
+
+def test_the_author_path_keeps_previously_loaded_permissions(lead):
+    """Approved: the author path is not re-checked under lock (as L1b-1 edits); only the Admin path is."""
+    s = lead
+    lead_id = s["lead"]["id"]
+    actor, effective, Membership = _stale_admin(s)
+    note = notes.add_note(actor, s["c1"].pk, effective, lead_id, "my own")
+    Membership.objects.filter(pk=s["admin2"].pk).update(access_level="user")
+    assert notes.update_note(actor, s["c1"].pk, effective, lead_id, note.pk, {"body": "still mine"}).body == "still mine"
+    notes.delete_note(actor, s["c1"].pk, effective, lead_id, note.pk)
+    assert LeadNote.objects.get(pk=note.pk).deleted_at is not None
+
+
+def test_pin_only_changes_are_not_rechecked(lead):
+    s = lead
+    lead_id = s["lead"]["id"]
+    note = add(s, "user", lead_id, "user's").json()
+    actor, effective, Membership = _stale_admin(s)
+    Membership.objects.filter(pk=s["admin2"].pk).update(access_level="user")
+    assert notes.update_note(actor, s["c1"].pk, effective, lead_id, note["id"], {"pinned": True}).pinned is True

@@ -20,6 +20,12 @@ Catalogue rules: the name is trimmed, 1 to 60 characters, unique in the company 
 is empty or ``#rrggbb`` (the clone's colour picker), stored lower-case. Catalogue changes write no
 audit log (approved). Tags are company-wide.
 
+Duplicate names (L1b-3.1): the pre-check compares ``Lower(name)`` with ``Lower(<input>)`` — the
+unique index's own expression — so it agrees with the database for every character (``iexact``
+compares UPPER(), which differs for e.g. "ẞ" / "ß" or the Kelvin sign). As a second guard, an
+``IntegrityError`` raised by exactly ``leads_tag_company_name_unique`` (also a concurrent insert) is
+reported as 409 ``tag_name_taken``; any other integrity error propagates unchanged.
+
 Tagging rules: a tag already on the lead (add) or not on it (remove) is a no-op: no event, no
 version change. A real change increments the lead ``version`` (without requiring
 ``expected_version``: adding / removing one tag cannot overwrite anyone's other change) and writes
@@ -28,7 +34,7 @@ which also serialises concurrent tagging of one lead. Archived leads accept tags
 """
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Value
 from django.db.models.functions import Lower
 
 from apps.access.exceptions import AccessDenied, AccessValidationError
@@ -40,6 +46,7 @@ from .editing import EDIT, Result, _event, _lock_visible, _save
 from .models import LeadTag, Tag
 
 MANAGE = "settings.pipelines"
+NAME_UNIQUE = "leads_tag_company_name_unique"
 
 
 class TagNameTaken(AccessValidationError):
@@ -68,12 +75,30 @@ def _require_manage(effective):
         raise AccessDenied("not_authorized", "You cannot manage tags.")
 
 
+def _name_taken(company_id, name, exclude_pk=None):
+    """Whether another tag of the company has this name, compared as the unique index does: Lower()."""
+    clash = Tag.objects.annotate(lowered=Lower("name")).filter(company_id=company_id, lowered=Lower(Value(name)))
+    if exclude_pk is not None:
+        clash = clash.exclude(pk=exclude_pk)
+    return clash.exists()
+
+
+def _violates_name_unique(error):
+    """True only if ``error`` was raised by the tag-name unique constraint (PostgreSQL or SQLite)."""
+    diag = getattr(getattr(error, "__cause__", None), "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if constraint is not None:
+        return constraint == NAME_UNIQUE
+    # SQLite names a violated unique index in its message: "UNIQUE constraint failed: index '<name>'".
+    return f"index '{NAME_UNIQUE}'" in str(error)
+
+
 def _save_tag(tag, fields=None):
     try:
         with transaction.atomic():
             tag.save(update_fields=fields) if fields else tag.save()
-    except IntegrityError:
-        if Tag.objects.filter(company_id=tag.company_id, name__iexact=tag.name).exclude(pk=tag.pk).exists():
+    except IntegrityError as error:
+        if _violates_name_unique(error):
             raise TagNameTaken() from None
         raise
 
@@ -82,7 +107,7 @@ def _save_tag(tag, fields=None):
 def create_tag(actor, company_id, effective, name, color=""):
     _require_manage(effective)
     with transaction.atomic():
-        if Tag.objects.filter(company_id=company_id, name__iexact=name).exists():
+        if _name_taken(company_id, name):
             raise TagNameTaken()
         tag = Tag(company_id=company_id, name=name, color=color)
         _save_tag(tag)
@@ -100,9 +125,7 @@ def update_tag(actor, company_id, effective, tag_id, changes):
         fields = [name for name in ("name", "color") if name in changes and changes[name] != getattr(tag, name)]
         if not fields:
             return tag
-        if "name" in fields and Tag.objects.filter(
-            company_id=company_id, name__iexact=changes["name"]
-        ).exclude(pk=tag.pk).exists():
+        if "name" in fields and _name_taken(company_id, changes["name"], exclude_pk=tag.pk):
             raise TagNameTaken()
         for name in fields:
             setattr(tag, name, changes[name])
