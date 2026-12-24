@@ -129,13 +129,19 @@ def test_0003_reverse_is_refused_while_a_side_or_label_exists(crm):
     admin = s["admin"]
     contacts.add_contact(Actor.api(admin), admin.company_id, get_effective(admin), lead.pk,
                          Lead.objects.get(pk=lead.pk).version, role="realtor", side="seller", person={"first_name": "Ana"})
-    before = fingerprint()
-    records = data_snapshot(table_names())
-    with pytest.raises(IrreversibleError) as refusal:
-        guarded_migrate("leads", "0002")
-    assert "leads.0003" in str(refusal.value) and "side or a label" in str(refusal.value)
-    assert fingerprint() == before and data_snapshot(table_names()) == records
-    assert applied("leads")[-1] == LEADS_0003
+    baseline = fingerprint()
+    try:
+        guarded_migrate("leads", LEADS_0003)  # D2.0: 0004 (index only) reverses first; 0003's refusal is under test
+        before = fingerprint()
+        records = data_snapshot(table_names())
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("leads", "0002")
+        assert "leads.0003" in str(refusal.value) and "side or a label" in str(refusal.value)
+        assert fingerprint() == before and data_snapshot(table_names()) == records
+        assert applied("leads")[-1] == LEADS_0003
+    finally:
+        guarded_migrate()
+    assert fingerprint() == baseline and pending_forward() == []
 
 
 def test_0003_reverse_is_refused_for_a_role_l1a_never_had(crm):
@@ -144,11 +150,17 @@ def test_0003_reverse_is_refused_for_a_role_l1a_never_had(crm):
     admin = s["admin"]
     contacts.add_contact(Actor.api(admin), admin.company_id, get_effective(admin), lead.pk,
                          Lead.objects.get(pk=lead.pk).version, role="family", person={"first_name": "Kin"})
-    before = fingerprint()
-    with pytest.raises(IrreversibleError) as refusal:
-        guarded_migrate("leads", "0002")
-    assert "role L1a did not have" in str(refusal.value)
-    assert fingerprint() == before and applied("leads")[-1] == LEADS_0003
+    baseline = fingerprint()
+    try:
+        guarded_migrate("leads", LEADS_0003)  # D2.0: 0004 (index only) reverses first
+        before = fingerprint()
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("leads", "0002")
+        assert "role L1a did not have" in str(refusal.value)
+        assert fingerprint() == before and applied("leads")[-1] == LEADS_0003
+    finally:
+        guarded_migrate()
+    assert fingerprint() == baseline and pending_forward() == []
 
 
 def test_contacts_0002_stops_on_an_organisation_only_record_of_another_kind(crm):

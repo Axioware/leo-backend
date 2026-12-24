@@ -34,8 +34,8 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     assert set(applied_order()) == on_disk
     # 27 of ours + accounts.0004-0007 + authn.0001-0002 + invitations.0002 + 12 of the JWT blacklist
     # + availability.0001 (Stage 11.4) + pipelines, sources, contacts and leads 0001, leads 0002 (L1a)
-    # + contacts.0002 and leads.0003 (L1b-4a.1)
-    assert len(on_disk) == 54
+    # + contacts.0002 and leads.0003 (L1b-4a.1) + leads.0004 (D2.0 board index)
+    assert len(on_disk) == 55
     assert pending_forward() == []
 
 
@@ -55,6 +55,7 @@ def test_application_order_respects_the_dependencies():
     assert at("leads.0001_initial") < at("leads.0002_lead_created_by")
     assert at("contacts.0001_initial") < at("contacts.0002_contact_version_and_naming_rule")  # L1b-4a.1
     assert at("leads.0002_lead_created_by") < at("leads.0003_leadcontact_roles_side_label")  # L1b-4a.1
+    assert at("leads.0003_leadcontact_roles_side_label") < at("leads.0004_lead_board_live_idx")  # D2.0
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():

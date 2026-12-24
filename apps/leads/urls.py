@@ -1,7 +1,8 @@
-"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1)."""
+"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1, D2.0)."""
 
 from django.urls import path
 
+from .board_views import BoardColumnCardsView, BoardHandoffCardsView, BoardOverviewView
 from .views import (
     LeadActivityView,
     LeadArchiveView,
@@ -37,4 +38,9 @@ urlpatterns = [
     path("leads/<uuid:lead_id>/tags/<uuid:tag_id>/", LeadTagView.as_view(), name="lead-tag"),
     path("tags/", TagListView.as_view(), name="tag-list"),
     path("tags/<uuid:tag_id>/", TagDetailView.as_view(), name="tag-detail"),
+    # D2.0 Kanban board reads (the literal "handoff" route first)
+    path("boards/<uuid:board_id>/view/", BoardOverviewView.as_view(), name="board-view"),
+    path("boards/<uuid:board_id>/columns/handoff/cards/", BoardHandoffCardsView.as_view(), name="board-handoff-cards"),
+    path("boards/<uuid:board_id>/columns/<uuid:stage_id>/cards/", BoardColumnCardsView.as_view(),
+         name="board-column-cards"),
 ]

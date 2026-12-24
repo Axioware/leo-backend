@@ -151,6 +151,14 @@ class Lead(UUIDModel, TimeStampedModel):
             models.Index(fields=["company", "created_at"], name="leads_lead_created_idx"),
             models.Index(fields=["company", "vendor"], name="leads_lead_vendor_idx"),
             models.Index(fields=["company", "created_by"], name="leads_lead_created_by_idx"),
+            # D2.0 Kanban: column counts, the first-50 window and the Newest-first keyset pages of
+            # the board's live leads (not archived, not deleted). Partial, so archived and deleted
+            # leads cost it nothing; leads_lead_board_stage_idx stays for every other reader.
+            models.Index(
+                fields=["company", "board", "stage", "-created_at", "-number"],
+                condition=Q(archived_at__isnull=True, deleted_at__isnull=True),
+                name="leads_lead_board_live_idx",
+            ),
         ]
 
     def __str__(self):

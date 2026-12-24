@@ -210,6 +210,8 @@ SPECTACULAR_SETTINGS = {
         # appear in several components next to other "kind" / "role" choice sets. Name them.
         "ContactKindEnum": "apps.contacts.models.ContactKind",
         "ContactRoleEnum": "apps.leads.constants.CONTACT_ROLES",
+        # D2.0: the board kind now appears in two components (Board, BoardRef); keep its existing name.
+        "BoardKindEnum": "apps.pipelines.models.Board.Kind",
     },
 }
 

@@ -41,6 +41,7 @@ def test_dependencies_are_minimal():
     assert {base, ("contacts", "0001_initial"), ("pipelines", "0001_initial"), ("sources", "0001_initial")} <= deps
     assert disk[("leads", "0002_lead_created_by")].dependencies == [("leads", "0001_initial")]
     assert disk[("leads", "0003_leadcontact_roles_side_label")].dependencies == [("leads", "0002_lead_created_by")]
+    assert disk[("leads", "0004_lead_board_live_idx")].dependencies == [("leads", "0003_leadcontact_roles_side_label")]
     assert disk[("contacts", "0002_contact_version_and_naming_rule")].dependencies == [("contacts", "0001_initial")]
 
 
@@ -52,10 +53,12 @@ def test_reverse_and_reapply_while_empty(crm):
     where = {"django_migrations": "t.app <> 'leads'"}
     records = data_snapshot(others, where=where)
     assert planned(("leads", None)) == [
-        ("leads.0003_leadcontact_roles_side_label", True), ("leads.0002_lead_created_by", True), ("leads.0001_initial", True),
+        ("leads.0004_lead_board_live_idx", True), ("leads.0003_leadcontact_roles_side_label", True),
+        ("leads.0002_lead_created_by", True), ("leads.0001_initial", True),
     ]
     try:
         output = guarded_migrate("leads", "zero")
+        assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
         assert "Unapplying leads.0002_lead_created_by" in output and "Unapplying leads.0001_initial" in output
         assert table_names() == sorted(others)
@@ -66,15 +69,16 @@ def test_reverse_and_reapply_while_empty(crm):
         output = guarded_migrate()
     assert "Applying leads.0001_initial" in output and "Applying leads.0002_lead_created_by" in output
     assert "Applying leads.0003_leadcontact_roles_side_label" in output
+    assert "Applying leads.0004_lead_board_live_idx" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(others, where=where) == records
 
 
 def test_reverse_is_refused_once_activity_exists(crm):
     """
-    A system-created lead records no creator, so 0003 and 0002 reverse (Django commits each
-    migration on its own); then leads.0001's guard refuses, keeping every lead table and row.
-    Reapplying 0002 and 0003 restores the exact schema.
+    A system-created lead records no creator, so 0004 (index only), 0003 and 0002 reverse (Django
+    commits each migration on its own); then leads.0001's guard refuses, keeping every lead table
+    and row. Reapplying 0002, 0003 and 0004 restores the exact schema.
     """
     from apps.access.actors import Actor
     from apps.access.resolver import get_effective
@@ -83,7 +87,7 @@ def test_reverse_is_refused_once_activity_exists(crm):
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]),
                          services.NewLead(first_name="Intake", phone="(312) 555-0142"))
     before = fingerprint()
-    keep = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label'))"}
+    keep = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx'))"}
     dropped = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
     records = data_snapshot(table_names(), where=keep, without_columns=dropped)
     try:
@@ -96,7 +100,9 @@ def test_reverse_is_refused_once_activity_exists(crm):
     finally:
         guarded_migrate()
     assert fingerprint() == before and pending_forward() == []
-    assert applied("leads") == ["0001_initial", "0002_lead_created_by", "0003_leadcontact_roles_side_label"]
+    assert applied("leads") == [
+        "0001_initial", "0002_lead_created_by", "0003_leadcontact_roles_side_label", "0004_lead_board_live_idx",
+    ]
     assert Lead.objects.count() == 1
 
 
@@ -108,12 +114,13 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]), services.NewLead(first_name="Intake"))
     baseline = fingerprint()
     others = [t for t in table_names() if t not in ("leads_lead", "leads_leadcontact")]
-    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label'))"}
+    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx'))"}
     records = data_snapshot(others, where=where)
     narrowed = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
     leads = data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed)
     try:
         output = guarded_migrate("leads", "0001")
+        assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
         assert "Unapplying leads.0002_lead_created_by" in output
         columns = [c[1] for c in fingerprint()["columns"] if c[0] == "leads_lead"]
@@ -124,6 +131,7 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
     finally:
         output = guarded_migrate()
     assert "Applying leads.0002_lead_created_by" in output and "Applying leads.0003_leadcontact_roles_side_label" in output
+    assert "Applying leads.0004_lead_board_live_idx" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed) == leads
 
@@ -136,7 +144,7 @@ def test_0002_reverse_is_refused_while_a_creator_is_recorded(crm):
     assert LeadEvent.objects.exists() and LeadStageHistory.objects.exists()
     baseline = fingerprint()
     try:
-        guarded_migrate("leads", "0002")  # 0003 reverses first (seller link only, no side / label)
+        guarded_migrate("leads", "0002")  # 0004 (index) and 0003 reverse first (seller link only, no side / label)
         before = fingerprint()
         records = data_snapshot(table_names())
         with pytest.raises(IrreversibleError) as refusal:
