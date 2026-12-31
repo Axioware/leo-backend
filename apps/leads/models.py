@@ -129,6 +129,10 @@ class Lead(UUIDModel, TimeStampedModel):
     rehab_estimate = _money()
     novation_mao = _money()
     list_price = _money()
+    # D2.3b-1 [LEO]: Offer %, stored independently as a percentage of ARV; never calculated from the
+    # other figures. Three decimal places (the observed LEO input). No range is enforced: LEO's
+    # save-time behaviour for out-of-range values is not observed [UNK].
+    offer_pct = models.DecimalField(max_digits=9, decimal_places=3, null=True, blank=True)
     # Who created the lead through the API (None for system intake). Attribution only: it is not a
     # seat and never changes with seat changes. The own-scope rule counts it (scope.CREATOR_IS_OWNER).
     created_by = models.ForeignKey(

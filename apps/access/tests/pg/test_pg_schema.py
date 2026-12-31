@@ -73,6 +73,7 @@ EXPECTED_CHECKS = {
     # D2.2c-2 Phase 1: deal types and deals
     "deal_settings_dealtype_builtin_not_removed", "deals_deal_status_timestamps",
     "deals_deal_cancelled_after_opened", "deals_deal_closed_after_opened", "deals_deal_fields_by_type",
+    "deals_deal_buyer_price_non_negative", "deals_deal_revenue_non_negative",  # D2.3b-1
     # D2.2c-2 Phase 2: gate records
     "leads_gaterecord_gate_valid", "leads_gaterecord_fields_by_gate", "leads_gaterecord_option_snapshot",
     "leads_gaterecord_category_snapshot", "leads_gaterecord_fingerprint_length",

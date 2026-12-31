@@ -4,8 +4,9 @@ Stage D2.2c-3 H1: the read side of the Under Contract hand-off.
 1. GET move-forms/ publishes the Under Contract ``deal_type`` field: required, the company's enabled
    and not removed deal types in position order, with stable ids and keys. The gate stays
    unsupported: moves into Under Contract are still refused ``move_form_unavailable``.
-2. LeadDetail ``current_deal``: the lead's open Deal (design §4), or null; cancelled and closed
-   Deals are history. Company isolation, a flat query count and the OpenAPI schema.
+2. LeadDetail ``current_deal``: the lead's open Deal (design §4), or null. From D2.3b-1 [LEO] a
+   cancelled or closed Deal stays current when the lead has no open one (the latest is shown).
+   Company isolation, a flat query count and the OpenAPI schema.
 """
 
 from datetime import date
@@ -34,6 +35,8 @@ pytestmark = pytest.mark.django_db
 CURRENT_DEAL_FIELDS = {
     "id", "deal_type", "status", "contract_price", "listed_at", "projected_fee", "scheduled_closing_date",
     "contract_sent_on", "listing_agreement_sent_on", "opened_at",
+    # D2.3b-1
+    "buyer_price", "revenue", "under_contract_on", "cancelled_at", "closed_at", "version", "under_mao",
 }
 
 
@@ -216,10 +219,12 @@ def test_the_type_label_is_live_and_the_key_is_stable(h1):
 
 
 @pytest.mark.parametrize("status,stamp", [("cancelled", "cancelled_at"), ("closed", "closed_at")])
-def test_cancelled_and_closed_deals_are_not_current(h1, status, stamp):
+def test_cancelled_and_closed_deals_stay_current(h1, status, stamp):
+    """D2.3b-1 [LEO]: the latest Deal stays visible whatever its status (it was hidden before)."""
     deal = open_deal(h1["lead"], dt.CASH)
     Deal.objects.filter(pk=deal.pk).update(status=status, **{stamp: timezone.now()})
-    assert detail(h1, h1["lead"])["current_deal"] is None
+    got = detail(h1, h1["lead"])["current_deal"]
+    assert got["id"] == str(deal.pk) and got["status"] == status and got[stamp] is not None
 
 
 @pytest.mark.parametrize("status,stamp", [("cancelled", "cancelled_at"), ("closed", "closed_at")])
@@ -252,22 +257,28 @@ def test_a_deal_of_another_company_is_never_reported_as_current(h1):
     lead = h1["lead"]
     foreign = Deal(lead=lead, deal_type=dtype(h1["c1"], dt.CASH))
     foreign.company_id, foreign.status = h1["c2"].pk, "open"
-    lead.open_deals = [foreign]
+    lead.deal_list = [foreign]
     assert current_deal_of(lead) is None
     assert LeadDetailSerializer().get_current_deal(lead) is None
 
 
-def test_the_reader_ignores_a_non_open_deal_even_if_one_is_handed_to_it(h1):
-    """Each layer holds alone: the prefetch fetches open Deals only, and the reader keeps open ones only."""
+def test_the_reader_picks_the_latest_historical_deal_when_none_is_open(h1):
+    """D2.3b-1: without an open Deal the most recently opened one is current, never an older one."""
     lead = h1["lead"]
-    for status, stamp in (("cancelled", "cancelled_at"), ("closed", "closed_at")):
-        d = open_deal(lead, dt.CASH)
-        Deal.objects.filter(pk=d.pk).update(status=status, **{stamp: timezone.now()})
-    lead.open_deals = list(Deal.objects.filter(lead=lead).select_related("deal_type"))  # not filtered
-    assert len(lead.open_deals) == 2 and current_deal_of(lead) is None
+    start = timezone.now()
+    older = open_deal(lead, dt.CASH)
+    Deal.objects.filter(pk=older.pk).update(status="closed", opened_at=start, closed_at=start)
+    newer = open_deal(lead, dt.JV)
+    later = start + timezone.timedelta(days=1)
+    Deal.objects.filter(pk=newer.pk).update(status="cancelled", opened_at=later, cancelled_at=later)
+    lead.deal_list = list(Deal.objects.filter(lead=lead).order_by("opened_at").select_related("deal_type"))
+    assert current_deal_of(lead).pk == newer.pk
+    lead.deal_list.reverse()  # the input order does not matter
+    assert current_deal_of(lead).pk == newer.pk
+    assert detail(h1, lead)["current_deal"]["id"] == str(newer.pk)
 
 
-def test_the_detail_prefetch_fetches_only_the_open_deal(h1):
+def test_the_detail_prefetch_fetches_every_deal_and_the_open_one_is_current(h1):
     from apps.leads.views import _detail
 
     lead = h1["lead"]
@@ -275,7 +286,8 @@ def test_the_detail_prefetch_fetches_only_the_open_deal(h1):
     Deal.objects.filter(pk=old.pk).update(status="closed", closed_at=timezone.now())
     new = open_deal(lead, dt.JV)
     fetched = _detail(Lead.objects.filter(pk=lead.pk)).get()
-    assert [d.pk for d in fetched.open_deals] == [new.pk]
+    assert {d.pk for d in fetched.deal_list} == {old.pk, new.pk}
+    assert current_deal_of(fetched).pk == new.pk  # an open Deal always wins over history
 
 
 def test_without_the_prefetch_the_reader_queries_the_open_deal_once(h1, django_assert_num_queries):

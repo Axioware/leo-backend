@@ -167,9 +167,11 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
+        ("teams.0001_initial", True), ("leads.0006_lead_offer_pct", True),  # D2.3b-1
+        ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
         ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("deals.0001_initial", True), ("leads.0001_initial", True),
+        ("leads.0002_lead_created_by", True), ("deals.0002_deal_editing", True),  # D2.3b-1
+        ("deals.0001_initial", True), ("leads.0001_initial", True),
         ("sources.0001_initial", True),
         ("pipelines.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),
         ("deal_settings.0004_handoffdefaults", True),  # D2.2c-3 H5

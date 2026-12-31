@@ -19,8 +19,19 @@ Field applicability is decided by the deal type's STABLE key, never its label [O
 never change.
 
 Preservation: deals are never deleted (ORM guard here, PROTECT on every relation, and the
-PostgreSQL trigger ``deals_deal_guard``). Once a deal is cancelled or closed, its status, type and
-closing timestamps no longer change; its company, lead and ``opened_at`` never change.
+PostgreSQL trigger ``deals_deal_guard``). Its company, lead and ``opened_at`` never change. Once a
+deal is cancelled or closed, its status and closing timestamps no longer change. Its type, figures
+and dates stay editable [LEO, D2.3b-1: DealType changes on open, cancelled and closed deals;
+migration 0002 relaxed the trigger accordingly].
+
+D2.3b-1 adds three independently stored fields [LEO]:
+
+* ``buyer_price`` and ``revenue`` (the Dispositions figures; revenue is the assignment fee);
+* ``under_contract_on``: the editable "Under contract date", a business DATE distinct from the
+  immutable ``opened_at`` timestamp. The hand-off sets it to the company's local date of the
+  opening [PROP]; migration 0002 backfills existing deals the same way.
+
+Under MAO is calculated on read (``apps.leads.serializers``), never stored.
 
 Not implemented in Phase 1 [OWNER]: any API, the hand-off service that opens a deal, and any
 re-contracting transition. The schema allows a new open deal after a cancelled one; no service
@@ -69,6 +80,10 @@ class Deal(UUIDModel, TimeStampedModel):
     listed_at = _money()
     projected_fee = _money()
     scheduled_closing_date = models.DateField(null=True, blank=True)
+    # D2.3b-1 [LEO]: the Dispositions figures and the editable Under contract date.
+    buyer_price = _money()
+    revenue = _money()
+    under_contract_on = models.DateField(null=True, blank=True)
     contract_sent_on = models.DateField(null=True, blank=True)
     listing_agreement_sent_on = models.DateField(null=True, blank=True)
 
@@ -123,6 +138,15 @@ class Deal(UUIDModel, TimeStampedModel):
             models.CheckConstraint(
                 condition=Q(projected_fee__isnull=True) | Q(projected_fee__gte=0),
                 name="deals_deal_projected_fee_non_negative",
+            ),
+            # D2.3b-1 [PROP]: non-negative like the other deal figures (LEO's own rule is not observed).
+            models.CheckConstraint(
+                condition=Q(buyer_price__isnull=True) | Q(buyer_price__gte=0),
+                name="deals_deal_buyer_price_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=Q(revenue__isnull=True) | Q(revenue__gte=0),
+                name="deals_deal_revenue_non_negative",
             ),
             models.CheckConstraint(condition=Q(version__gte=1), name="deals_deal_version_positive"),
         ]

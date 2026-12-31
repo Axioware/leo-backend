@@ -8,7 +8,10 @@ from apps.contacts.models import Contact, ContactPoint
 from apps.deals.models import Deal
 from apps.sources.models import Source, Vendor
 
+from apps.deal_settings import deal_types as dt
+
 from . import constants as c
+from .deal_editing import pick_current
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadSeat, LeadTag, Property, Tag
 from .services import ADD_PROPERTY
 
@@ -157,8 +160,27 @@ class CurrentDealTypeSerializer(serializers.Serializer):
     label = serializers.CharField()
 
 
+def under_mao(deal, lead):
+    """
+    D2.3b-1: Under MAO, calculated on read and never stored [LEO]: the applicable MAO minus the
+    contract price. The applicable MAO is the lead's Novation MAO for a Novation deal when it is set,
+    otherwise its Cash MAO [inference from the live examples, pending another Novation example].
+    None when there is no applicable MAO or no contract price (a Retail Listing deal has none).
+    May be negative (the deal is above its MAO).
+    """
+    if deal.contract_price is None:
+        return None
+    mao = lead.novation_mao if deal.deal_type_key == dt.NOVATION and lead.novation_mao is not None else lead.cash_mao
+    return None if mao is None else mao - deal.contract_price
+
+
 class CurrentDealSerializer(serializers.Serializer):
-    """D2.2c-3 H1: the lead's open Deal (design §4, §6.2). Read only."""
+    """
+    The lead's current Deal (design §4, §6.2): D2.2c-3 H1, and from D2.3b-1 the latest one whatever
+    its status (``deal_editing.pick_current``), with its version (for editing), the Dispositions
+    figures, the editable Under contract date and the calculated Under MAO. Read only. Pass the
+    lead as ``context["lead"]`` for Under MAO (null without it).
+    """
 
     id = serializers.UUIDField()
     deal_type = serializers.SerializerMethodField()
@@ -170,25 +192,47 @@ class CurrentDealSerializer(serializers.Serializer):
     contract_sent_on = serializers.DateField(allow_null=True)
     listing_agreement_sent_on = serializers.DateField(allow_null=True)
     opened_at = serializers.DateTimeField()
+    # D2.3b-1
+    buyer_price = serializers.DecimalField(max_digits=14, decimal_places=2, allow_null=True)
+    revenue = serializers.DecimalField(
+        max_digits=14, decimal_places=2, allow_null=True, help_text="The assignment fee.",
+    )
+    under_contract_on = serializers.DateField(
+        allow_null=True, help_text="The editable Under contract date (a business date, not opened_at).",
+    )
+    cancelled_at = serializers.DateTimeField(allow_null=True)
+    closed_at = serializers.DateTimeField(allow_null=True)
+    version = serializers.IntegerField(help_text="Send as expected_version / deal_expected_version to edit.")
+    under_mao = serializers.SerializerMethodField()
 
     @extend_schema_field(CurrentDealTypeSerializer)
     def get_deal_type(self, deal):
         t = deal.deal_type
         return {"id": t.pk, "key": t.key, "label": t.label}
 
+    @extend_schema_field(serializers.DecimalField(
+        max_digits=15, decimal_places=2, allow_null=True,
+        help_text="Calculated, never stored: (Novation MAO for a Novation deal when set, else Cash MAO) minus the "
+        "contract price; null without an applicable MAO or contract price.",
+    ))
+    def get_under_mao(self, deal):
+        lead = self.context.get("lead")
+        value = under_mao(deal, lead) if lead is not None else None
+        return None if value is None else f"{value:.2f}"
+
 
 def current_deal_of(lead):
     """
-    The lead's current Deal: its open one (at most one, ``deals_deal_one_open_per_lead``), or None.
-    Cancelled and closed Deals are history, never current. Uses the ``open_deals`` prefetch of the
-    lead detail read path when present (no extra query per lead); otherwise one query. Only a
-    Deal of the lead's own company is returned.
+    The lead's current Deal (``deal_editing.pick_current``): its open one, otherwise its latest
+    cancelled or closed one (D2.3b-1 [LEO]), or None. Uses the ``deal_list`` prefetch of the lead
+    detail read path when present (no extra query per lead); otherwise one query. Only a Deal of the
+    lead's own company is returned.
     """
-    if hasattr(lead, "open_deals"):
-        deals = lead.open_deals
+    if hasattr(lead, "deal_list"):
+        deals = lead.deal_list
     else:
-        deals = list(Deal.objects.filter(lead=lead, status=Deal.Status.OPEN).select_related("deal_type"))
-    return next((d for d in deals if d.status == "open" and d.company_id == lead.company_id), None)
+        deals = list(Deal.objects.filter(lead=lead).select_related("deal_type"))
+    return pick_current(deals, lead.company_id)
 
 
 class LeadDetailSerializer(_LeadBase):
@@ -201,15 +245,16 @@ class LeadDetailSerializer(_LeadBase):
         model = Lead
         fields = [
             "id", "number", "board", "stage", "stage_entered_at", "temperature", "channel", "vendor", "source",
-            *c.MONEY_FIELDS, "contacts", "properties", "seats", "tags", "current_deal", "created_by_id", "version",
+            *c.MONEY_FIELDS, "offer_pct", "contacts", "properties", "seats", "tags", "current_deal", "created_by_id",
+            "version",
             "archived_at", "created_at", "updated_at",
         ]
 
     @extend_schema_field(CurrentDealSerializer(allow_null=True))
     def get_current_deal(self, lead):
-        """The open Deal, or null when the lead has none (D2.2c-3 H1)."""
+        """The current Deal (open, else the latest cancelled or closed one), or null without any (D2.3b-1)."""
         deal = current_deal_of(lead)
-        return None if deal is None else CurrentDealSerializer(deal).data
+        return None if deal is None else CurrentDealSerializer(deal, context={"lead": lead}).data
 
 
 class DuplicatePhoneSerializer(serializers.Serializer):
@@ -233,8 +278,68 @@ class LeadUpdateSerializer(CompanyScopedSerializerMixin, serializers.Serializer)
     rehab_estimate = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
     novation_mao = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
     list_price = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True)
+    offer_pct = serializers.DecimalField(  # D2.3b-1: no range enforced (LEO's rule unobserved)
+        max_digits=9, decimal_places=3, required=False, allow_null=True,
+        help_text="Offer %: a percentage of ARV, stored as sent (three decimals); never calculated.",
+    )
     vendor = CompanyScopedRelatedField(queryset=Vendor.objects.all(), required=False, allow_null=True)
     source = CompanyScopedRelatedField(queryset=Source.objects.all(), required=False, allow_null=True)
+
+
+def _amount(help_text=""):
+    return serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True, help_text=help_text,
+    )
+
+
+class DealUpdateSerializer(serializers.Serializer):
+    """D2.3b-1 PATCH of the current Deal: expected_version (the Deal's) plus any of these (sent = set)."""
+
+    expected_version = serializers.IntegerField(min_value=1, help_text="The Deal's version.")
+    buyer_price = _amount()
+    revenue = _amount("The assignment fee.")
+    deal_type = serializers.UUIDField(required=False, help_text="A DealType id; allowed on open, cancelled and closed deals.")
+    under_contract_on = serializers.DateField(required=False, allow_null=True)
+
+
+class AcquisitionsUpdateSerializer(serializers.Serializer):
+    """
+    D2.3b-1 PATCH of the Acquisitions section: one Save for the Lead's and the Deal's fields together.
+    expected_version is the lead's; deal_expected_version (the Deal's) is required with any Deal field.
+    """
+
+    expected_version = serializers.IntegerField(min_value=1, help_text="The lead's version.")
+    deal_expected_version = serializers.IntegerField(min_value=1, required=False)
+    # Lead-owned (the same columns as the lead PATCH)
+    asking_price = _amount()
+    last_offer = _amount()
+    arv = _amount()
+    cash_mao = _amount()
+    rehab_estimate = _amount("Rehab costs.")
+    novation_mao = _amount()
+    offer_pct = serializers.DecimalField(
+        max_digits=9, decimal_places=3, required=False, allow_null=True,
+        help_text="Offer %: a percentage of ARV, stored as sent (three decimals); never calculated.",
+    )
+    list_price = _amount()
+    # Deal-owned
+    contract_price = _amount("Under contract price (contract deal types).")
+    listed_at = _amount("The listing price (Retail Listing).")
+    projected_fee = _amount()
+    deal_type = serializers.UUIDField(required=False)
+    under_contract_on = serializers.DateField(required=False, allow_null=True)
+
+
+class DealVersionConflictSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    current_version = serializers.IntegerField()
+
+
+class DealEditInvalidSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    fields = serializers.DictField(child=serializers.ListField(child=serializers.DictField()))
 
 
 class MoveFormSubmissionSerializer(serializers.Serializer):

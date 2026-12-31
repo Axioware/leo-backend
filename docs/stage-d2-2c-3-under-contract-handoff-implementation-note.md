@@ -58,6 +58,8 @@ Variant fields carry `applies_when` `{field: "deal_type", option_flag}`. A field
   * `scheduled_closing_date`, `contract_sent_on`, `listing_agreement_sent_on`;
   * `opened_at`.
 * Cancelled and closed Deals are history and never shown as current.
+* Superseded by D2.3b-1 (`docs/stage-d2-3b-1-deal-editing-implementation-note.md`): the latest Deal stays
+  current when it is cancelled or closed, and more fields were added.
 * The read path prefetches the open Deal (`open_deals`), so the read does not add a query per lead.
 
 ## 3. Hand-off eligibility: Sales to Operations (`apps/leads/gates.py`)

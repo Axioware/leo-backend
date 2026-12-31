@@ -76,6 +76,8 @@ PRIMARY_CONTACT_CHANGED = "primary_contact_changed"
 CONTACT_REMOVED = "contact_removed"
 CONTACT_UPDATED = "contact_updated"
 CONTACT_ROLE_MIGRATED = "contact_role_migrated"  # written by leads.0003 for each converted legacy role
+# D2.3b-1 (the deal id and the changed fields' old / new values)
+DEAL_UPDATED = "deal_updated"  # D2.3b-1: a Deal field changed (data: deal, changes)
 
 # LeadGateRecord.gate (D2.2c-2 Phase 2): the gates a submitted move form can record. The values equal
 # ``gates.<GATE>.key``. under_contract is reserved for the hand-off milestone (nothing writes it yet).

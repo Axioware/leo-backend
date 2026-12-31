@@ -131,7 +131,7 @@ def test_0003_reverse_is_refused_while_a_side_or_label_exists(crm):
                          Lead.objects.get(pk=lead.pk).version, role="realtor", side="seller", person={"first_name": "Ana"})
     baseline = fingerprint()
     try:
-        guarded_migrate("leads", LEADS_0003)  # 0005 (no gate record) and 0004 (index only) reverse first; 0003's refusal is under test
+        guarded_migrate("leads", LEADS_0003)  # 0006 (no Offer %), 0005 (no gate record) and 0004 (index only) reverse first; 0003's refusal is under test
         before = fingerprint()
         records = data_snapshot(table_names())
         with pytest.raises(IrreversibleError) as refusal:
@@ -152,7 +152,7 @@ def test_0003_reverse_is_refused_for_a_role_l1a_never_had(crm):
                          Lead.objects.get(pk=lead.pk).version, role="family", person={"first_name": "Kin"})
     baseline = fingerprint()
     try:
-        guarded_migrate("leads", LEADS_0003)  # 0005 (no gate record) and 0004 (index only) reverse first
+        guarded_migrate("leads", LEADS_0003)  # 0006 (no Offer %), 0005 (no gate record) and 0004 (index only) reverse first
         before = fingerprint()
         with pytest.raises(IrreversibleError) as refusal:
             guarded_migrate("leads", "0002")

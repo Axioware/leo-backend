@@ -64,12 +64,15 @@ def test_reverse_and_reapply_while_empty(crm):
     where = {"django_migrations": "t.app NOT IN ('leads', 'deals')"}
     records = data_snapshot(others, where=where)
     assert planned(("leads", None)) == [
+        ("leads.0006_lead_offer_pct", True),  # D2.3b-1
         ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
         ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("deals.0001_initial", True), ("leads.0001_initial", True),
+        ("leads.0002_lead_created_by", True), ("deals.0002_deal_editing", True),  # D2.3b-1
+        ("deals.0001_initial", True), ("leads.0001_initial", True),
     ]
     try:
         output = guarded_migrate("leads", "zero")
+        assert "Unapplying leads.0006_lead_offer_pct" in output and "Unapplying deals.0002_deal_editing" in output
         assert "Unapplying leads.0005_leadgaterecord" in output
         assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
@@ -85,14 +88,16 @@ def test_reverse_and_reapply_while_empty(crm):
     assert "Applying leads.0003_leadcontact_roles_side_label" in output
     assert "Applying leads.0004_lead_board_live_idx" in output and "Applying deals.0001_initial" in output
     assert "Applying leads.0005_leadgaterecord" in output
+    assert "Applying leads.0006_lead_offer_pct" in output and "Applying deals.0002_deal_editing" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(others, where=where) == records
 
 
 def test_reverse_is_refused_once_activity_exists(crm):
     """
-    A system-created lead records no creator, so 0005 (no gate record), 0004 (index only), 0003 and 0002 reverse (Django
-    commits each migration on its own), and so does deals.0001 (no deal exists); then leads.0001's
+    A system-created lead records no creator and no Offer %, so 0006, 0005 (no gate record), 0004 (index only), 0003
+    and 0002 reverse (Django commits each migration on its own), and so do deals.0002 and deals.0001 (no deal
+    exists); then leads.0001's
     guard refuses, keeping every lead table and row. Reapplying restores the exact schema.
     """
     from apps.access.actors import Actor
@@ -102,8 +107,8 @@ def test_reverse_is_refused_once_activity_exists(crm):
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]),
                          services.NewLead(first_name="Intake", phone="(312) 555-0142"))
     before = fingerprint()
-    keep = {"django_migrations": "NOT (t.app = 'deals' OR (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord')))"}
-    dropped = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
+    keep = {"django_migrations": "NOT (t.app = 'deals' OR (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord', '0006_lead_offer_pct')))"}
+    dropped = {"leads_lead": ["created_by_id", "offer_pct"], "leads_leadcontact": ["side", "label"]}
     kept = [t for t in table_names() if t not in DEALS_TABLES | GATE_TABLES]
     records = data_snapshot(kept, where=keep, without_columns=dropped)
     try:
@@ -118,7 +123,7 @@ def test_reverse_is_refused_once_activity_exists(crm):
     assert fingerprint() == before and pending_forward() == []
     assert applied("leads") == [
         "0001_initial", "0002_lead_created_by", "0003_leadcontact_roles_side_label", "0004_lead_board_live_idx",
-        "0005_leadgaterecord",
+        "0005_leadgaterecord", "0006_lead_offer_pct",
     ]
     assert Lead.objects.count() == 1
 
@@ -131,12 +136,13 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]), services.NewLead(first_name="Intake"))
     baseline = fingerprint()
     others = [t for t in table_names() if t not in {"leads_lead", "leads_leadcontact"} | GATE_TABLES]
-    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord'))"}
+    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord', '0006_lead_offer_pct'))"}
     records = data_snapshot(others, where=where)
-    narrowed = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
+    narrowed = {"leads_lead": ["created_by_id", "offer_pct"], "leads_leadcontact": ["side", "label"]}
     leads = data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed)
     try:
         output = guarded_migrate("leads", "0001")
+        assert "Unapplying leads.0006_lead_offer_pct" in output  # D2.3b-1
         assert "Unapplying leads.0005_leadgaterecord" in output
         assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
@@ -150,6 +156,7 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
         output = guarded_migrate()
     assert "Applying leads.0002_lead_created_by" in output and "Applying leads.0003_leadcontact_roles_side_label" in output
     assert "Applying leads.0004_lead_board_live_idx" in output and "Applying leads.0005_leadgaterecord" in output
+    assert "Applying leads.0006_lead_offer_pct" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed) == leads
 
@@ -177,8 +184,9 @@ def test_0002_reverse_is_refused_while_a_creator_is_recorded(crm):
 
 def test_reverse_stops_at_deals_0001_while_a_deal_exists(crm):
     """
-    D2.2c-2 Phase 1: with a deal recorded, leads.0005, 0004, 0003 and 0002 reverse, then deals.0001's guard
-    refuses before dropping anything: the deal, every lead table and leads.0001 stay. Reapplying
+    D2.2c-2 Phase 1: with a deal recorded, leads.0006, 0005, 0004, 0003 and 0002 reverse, and so does
+    deals.0002 (D2.3b-1: the deal holds none of its values and no lead holds an Offer %); then deals.0001's
+    guard refuses before dropping anything: the deal, every lead table and leads.0001 stay. Reapplying
     restores the exact schema.
     """
     from apps.access.actors import Actor
@@ -193,8 +201,9 @@ def test_reverse_stops_at_deals_0001_while_a_deal_exists(crm):
     ensure_default_deal_types(crm["c1"])
     deal = Deal.objects.create(lead=created.lead, deal_type=DealType.objects.get(company=crm["c1"], key="cash"))
     before = fingerprint()
-    keep = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord'))"}
-    dropped = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
+    keep = {"django_migrations": "NOT ((t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord', '0006_lead_offer_pct')) OR (t.app = 'deals' AND t.name = '0002_deal_editing'))"}
+    dropped = {"leads_lead": ["created_by_id", "offer_pct"], "leads_leadcontact": ["side", "label"],
+               "deals_deal": ["buyer_price", "revenue", "under_contract_on"]}  # D2.3b-1
     kept = [t for t in table_names() if t not in GATE_TABLES]
     records = data_snapshot(kept, where=keep, without_columns=dropped)
     try:
@@ -236,12 +245,16 @@ def test_reverse_stops_at_leads_0005_while_a_gate_record_exists(crm):
                       "", form={"gate": "cold", "reason": str(reason.pk)})
     record = LeadGateRecord.objects.get(lead=lead)
     before = fingerprint()
-    records = data_snapshot(table_names())
+    # D2.3b-1: leads.0006 (no Offer % recorded) reverses first and is committed on its own; 0005 then refuses.
+    no_offer_pct = {"leads_lead": ["offer_pct"]}
+    not_0006 = {"django_migrations": "NOT (t.app = 'leads' AND t.name = '0006_lead_offer_pct')"}
+    records = data_snapshot(table_names(), without_columns=no_offer_pct, where=not_0006)
     try:
         with pytest.raises(IrreversibleError) as refusal:
             guarded_migrate("leads", "0004")
         assert "leads.0005" in str(refusal.value) and "1 gate record(s) exist" in str(refusal.value)
-        assert fingerprint() == before and data_snapshot(table_names()) == records
+        assert {k: [i for i in v if tuple(i[:2]) != ("leads_lead", "offer_pct")] for k, v in before.items()} == fingerprint()
+        assert data_snapshot(table_names(), without_columns=no_offer_pct, where=not_0006) == records
         assert applied("leads")[-1] == "0005_leadgaterecord"
     finally:
         guarded_migrate()

@@ -49,7 +49,8 @@ the deal type, figures, dates and holders (``move_gates``; the holders' membersh
      an open Deal -> ``deal_already_open``; any cancelled or closed Deal -> ``recontract_not_supported``;
      a Dispo / TC seat held by a different member -> ``seat_already_held`` (same member: kept; an
      omitted optional Dispo leaves the seat as it is). All 409;
-  8. writes: the ``Deal`` (open, opened_by the actor), the empty Dispo / TC seats, the note, then
+  8. writes: the ``Deal`` (open, opened_by the actor; D2.3b-1: ``under_contract_on`` = the company's
+     local date of the opening, read with the company row in step 2), the empty Dispo / TC seats, the note, then
      ``LeadStageHistory`` -> ``LeadGateRecord`` (with the history and the Deal) -> the Lead (one version
      increment) -> ``stage_changed`` -> one ``seat_assigned`` per filled seat -> ``note_added``.
 
@@ -60,6 +61,7 @@ cancelled or closed Deal is not supported ([OWNER]).
 """
 
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
@@ -77,7 +79,7 @@ from . import gates, move_gates, scope, seats
 from .models import Lead, LeadEvent, LeadGateRecord, LeadNote, LeadSeat, LeadStageHistory
 
 EDIT, DELETE = "leads.edit", "leads.delete"
-EDITABLE_FIELDS = ("temperature", *c.MONEY_FIELDS, "vendor", "source")
+EDITABLE_FIELDS = ("temperature", *c.MONEY_FIELDS, "offer_pct", "vendor", "source")  # D2.3b-1: + offer_pct
 
 
 class SeatAlreadyHeld(AccessValidationError):
@@ -261,20 +263,28 @@ def _plain_move(actor, company_id, effective, lead_id, expected_version, board_i
         return Result(lead, True)
 
 
-def _company_status_for_share(company_id):
-    """The company's status, read with its row locked ``FOR SHARE`` (PostgreSQL; SQLite has no row locks)."""
+def _company_for_share(company_id):
+    """
+    The company's ``(status, timezone)``, read with its row locked ``FOR SHARE`` (PostgreSQL; SQLite
+    has no row locks), or ``(None, None)``. One query: the timezone gives the hand-off's business
+    date (D2.3b-1) without another read.
+    """
     if connection.vendor != "postgresql":
-        return Company.objects.filter(pk=company_id).values_list("status", flat=True).first()
+        row = Company.objects.filter(pk=company_id).values_list("status", "timezone").first()
+        return row if row else (None, None)
     table = connection.ops.quote_name(Company._meta.db_table)
     with connection.cursor() as cursor:
-        cursor.execute(f"SELECT status FROM {table} WHERE id = %s FOR SHARE", [company_id])
+        cursor.execute(f"SELECT status, timezone FROM {table} WHERE id = %s FOR SHARE", [company_id])
         row = cursor.fetchone()
-    return row[0] if row else None
+    return tuple(row) if row else (None, None)
 
 
 def _reauthorize_gated(actor, company_id):
-    """Step 2 (module notes): the company row FOR SHARE, then the actor's leads.edit from the database."""
-    status = _company_status_for_share(company_id)
+    """
+    Step 2 (module notes): the company row FOR SHARE, then the actor's leads.edit from the database.
+    Returns ``(effective, company_timezone)``.
+    """
+    status, company_timezone = _company_for_share(company_id)
     if status == Company.Status.SUSPENDED:
         raise AccessDenied("company_suspended", "This company is suspended.")
     membership = (
@@ -287,7 +297,16 @@ def _reauthorize_gated(actor, company_id):
     fresh = resolver.get_effective(membership) if membership is not None else None
     if fresh is None or not fresh.allows(EDIT):
         raise AccessDenied("not_authorized", "You cannot change this lead.")
-    return fresh
+    return fresh, company_timezone
+
+
+def business_date(company_timezone, instant):
+    """``instant``'s calendar date in the company's timezone (UTC when unknown or invalid)."""
+    try:
+        zone = ZoneInfo(company_timezone or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("UTC")
+    return instant.astimezone(zone).date()
 
 
 @retry_on_deadlock
@@ -298,7 +317,7 @@ def _gated_move(actor, company_id, effective, lead_id, expected_version, board_i
         raise AccessValidationError("reason_not_allowed", "Leave reason empty when sending a form.")
     fingerprint = move_gates.fingerprint(lead_id, board_id, stage_id, form)
     with transaction.atomic():
-        effective = _reauthorize_gated(actor, company_id)
+        effective, company_timezone = _reauthorize_gated(actor, company_id)
         if request_id is not None:
             move_gates.lock_request(company_id, request_id)
             earlier = LeadGateRecord.objects.filter(company_id=company_id, request_id=request_id).first()
@@ -333,9 +352,13 @@ def _gated_move(actor, company_id, effective, lead_id, expected_version, board_i
         # Every refusal is behind us: the writes.
         deal = None
         if handoff:
+            opened_at = timezone.now()
             deal = Deal.objects.create(
                 company_id=company_id, lead=lead, deal_type=submission.deal_type,
-                opened_by_id=actor.membership_id, **submission.deal_fields,
+                opened_by_id=actor.membership_id, opened_at=opened_at,
+                # D2.3b-1 [PROP]: the editable Under contract date starts as the opening's local date.
+                under_contract_on=business_date(company_timezone, opened_at),
+                **submission.deal_fields,
             )
             for role, holder in new_seats.items():
                 LeadSeat.objects.create(company_id=company_id, lead=lead, role=role, membership=holder)

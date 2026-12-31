@@ -39,7 +39,8 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     # + deal_settings.0002 and deals.0001 (D2.2c-2 Phase 1 deal types and deals)
     # + deal_settings.0003 and leads.0005 (D2.2c-2 Phase 2 option identity keys and gate records)
     # + deal_settings.0004 (D2.2c-3 H5 hand-off defaults)
-    assert len(on_disk) == 61
+    # + deals.0002 and leads.0006 (D2.3b-1 deal editing and Offer %)
+    assert len(on_disk) == 63
     assert pending_forward() == []
 
 
@@ -69,6 +70,9 @@ def test_application_order_respects_the_dependencies():
         assert at(dependency) < at("leads.0005_leadgaterecord")
     for dependency in ("deal_settings.0003_option_identity_keys", f"accounts.{ACCOUNTS_3}"):  # D2.2c-3 H5
         assert at(dependency) < at("deal_settings.0004_handoffdefaults")
+    for dependency in ("deals.0001_initial", f"accounts.{ACCOUNTS_3}"):  # D2.3b-1
+        assert at(dependency) < at("deals.0002_deal_editing")
+    assert at("leads.0005_leadgaterecord") < at("leads.0006_lead_offer_pct")  # D2.3b-1
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():

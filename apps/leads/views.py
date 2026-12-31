@@ -88,16 +88,20 @@ from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
 from apps.deals.models import Deal
 
-from . import contacts, editing, notes, scope, tags, timeline
+from . import contacts, deal_editing, editing, notes, scope, tags, timeline
 from .gates import MoveBlocked
 from .move_gates import MoveFormInvalid
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadTag
 from .serializers import (
+    AcquisitionsUpdateSerializer,
     ActivityItemSerializer,
     ContactLinkCreateSerializer,
     ContactLinkUpdateSerializer,
     ContactSerializer,
     ContactVersionConflictSerializer,
+    DealEditInvalidSerializer,
+    DealUpdateSerializer,
+    DealVersionConflictSerializer,
     DuplicatePhoneSerializer,
     ExpectedVersionSerializer,
     LeadCardSerializer,
@@ -121,17 +125,22 @@ from .services import DuplicatePhone, NewLead, create_lead
 NOT_FOUND_CODES = {
     "lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found",
     "contact_link_not_found", "contact_not_found",
+    "deal_not_found",  # D2.3b-1
 }
 CONFLICT_CODES = {
     "tag_name_taken", "contact_already_on_lead", "primary_contact_locked", "request_id_conflict",
     # D2.2c-3 H3: the hand-off's state refusals.
     "deal_already_open", "recontract_not_supported", "seat_already_held",
+    # D2.3b-1: deal editing
+    "no_deal", "deal_not_current",
 }
 REPLAY_HEADER = "Idempotent-Replay"
 MAX_TAG_FILTER = 20
 CREATE_FIELDS = set(LeadCreateSerializer().fields)
 UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
 MOVE_FIELDS = set(LeadMoveSerializer().fields)
+DEAL_UPDATE_FIELDS = set(DealUpdateSerializer().fields)  # D2.3b-1
+ACQUISITIONS_FIELDS = set(AcquisitionsUpdateSerializer().fields)
 
 
 def _error(detail, code, http, **extra):
@@ -143,7 +152,7 @@ class _LeadErrorsMixin:
         if isinstance(exc, DuplicatePhone):
             cards = LeadCardSerializer(_cards(Lead.objects.filter(pk__in=exc.duplicates)).order_by("number"), many=True).data
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, duplicates=cards)
-        if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict)):
+        if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict, deal_editing.DealVersionConflict)):
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, current_version=exc.current)
         if isinstance(exc, MoveBlocked):
             gate = None
@@ -158,6 +167,8 @@ class _LeadErrorsMixin:
                     "name": exc.stage.name, "manual_move": exc.stage.manual_move,
                 }
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, gate=gate, **extra)
+        if isinstance(exc, deal_editing.DealEditInvalid):
+            return _error(exc.messages[0], exc.code, status.HTTP_400_BAD_REQUEST, fields=exc.fields)
         if isinstance(exc, MoveFormInvalid):
             return _error(exc.messages[0], exc.code, status.HTTP_400_BAD_REQUEST, fields=exc.fields)
         if isinstance(exc, editing.SeatAlreadyHeld):
@@ -195,9 +206,9 @@ def _detail(leads):
         Prefetch("property_links", queryset=LeadProperty.objects.select_related("property")),
         "seats",
         Prefetch("tag_links", queryset=LeadTag.objects.select_related("tag").order_by("tag__name")),
-        # D2.2c-3 H1: current_deal, one query for the open Deal with its type (no N+1).
-        Prefetch("deals", queryset=Deal.objects.filter(status=Deal.Status.OPEN).select_related("deal_type"),
-                 to_attr="open_deals"),
+        # current_deal (D2.2c-3 H1; D2.3b-1: the latest Deal whatever its status): one query for the
+        # lead's Deals with their types (no N+1); the serializer picks the current one.
+        Prefetch("deals", queryset=Deal.objects.select_related("deal_type"), to_attr="deal_list"),
     )
 
 
@@ -379,6 +390,70 @@ class LeadDetailView(_LeadView):
                             effective_permissions(request, request.tenant), lead_id,
                             serializer.validated_data["expected_version"])
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+DEAL_EDIT_ERRORS = {
+    400: DealEditInvalidSerializer, 403: ERROR, 404: ERROR,
+    409: OpenApiResponse(DealVersionConflictSerializer, description=(
+        "version_conflict / deal_version_conflict with current_version; no_deal, deal_not_current without it."
+    )),
+}
+
+
+class LeadAcquisitionsView(_LeadView):
+    """D2.3b-1: the Acquisitions section's one Save (``deal_editing.update_acquisitions``)."""
+
+    permission_required = {"patch": "leads.edit"}
+
+    @extend_schema(request=AcquisitionsUpdateSerializer, responses={200: LeadDetailSerializer, **DEAL_EDIT_ERRORS})
+    def patch(self, request, company_id, lead_id):
+        """
+        Save the Acquisitions section: the lead's figures and Offer % and the current Deal's price, fee, type
+        and Under contract date, together or not at all. expected_version is the lead's; deal_expected_version
+        (the Deal's) is required with any Deal field. Stale either: 409, nothing saved. Errors:
+        400 invalid_request, unknown_field, deal_expected_version_required, deal_edit_invalid (fields);
+        403 not_authorized, company_suspended; 404 lead_not_found; 409 version_conflict, deal_version_conflict,
+        no_deal.
+        """
+        body, error = _body(request, ACQUISITIONS_FIELDS)
+        if error:
+            return error
+        serializer = AcquisitionsUpdateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_version")
+        deal_version = changes.pop("deal_expected_version", None)
+        deal_editing.update_acquisitions(Actor.api(request.membership), request.company.pk,
+                                         effective_permissions(request, request.tenant), lead_id, version,
+                                         deal_version, changes)
+        return _detail_response(lead_id)
+
+
+class LeadDealView(_LeadView):
+    """D2.3b-1: edit the lead's current Deal (``deal_editing.update_deal``)."""
+
+    permission_required = {"patch": "leads.edit"}
+
+    @extend_schema(request=DealUpdateSerializer, responses={200: LeadDetailSerializer, **DEAL_EDIT_ERRORS})
+    def patch(self, request, company_id, lead_id, deal_id):
+        """
+        Edit the current Deal's buyer price, revenue, deal type or Under contract date (the deal type may change
+        on open, cancelled and closed deals). expected_version is the Deal's. Errors: 400 invalid_request,
+        unknown_field, deal_edit_invalid (fields); 403 not_authorized, company_suspended; 404 lead_not_found,
+        deal_not_found; 409 deal_version_conflict, deal_not_current.
+        """
+        body, error = _body(request, DEAL_UPDATE_FIELDS)
+        if error:
+            return error
+        serializer = DealUpdateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_version")
+        deal_editing.update_deal(Actor.api(request.membership), request.company.pk,
+                                 effective_permissions(request, request.tenant), lead_id, deal_id, version, changes)
+        return _detail_response(lead_id)
 
 
 class LeadMoveView(_LeadView):

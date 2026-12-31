@@ -330,18 +330,42 @@ def test_an_open_deal_can_be_edited_and_cancelled(s):
 @pytest.mark.parametrize("terminal", ["cancelled", "closed"])
 @pytest.mark.parametrize("assignment", [
     "status = 'open', cancelled_at = NULL, closed_at = NULL",
-    "deal_type_id = %s, deal_type_key = 'novation'",
     "cancelled_at = cancelled_at + interval '1 second', closed_at = closed_at + interval '1 second'",
 ])
-def test_a_terminal_deal_keeps_its_status_type_and_closing_time(s, terminal, assignment):
+def test_a_terminal_deal_keeps_its_status_and_closing_time(s, terminal, assignment):
     now = timezone.now()
     deal = Deal.objects.create(lead=s["lead"], deal_type=dtype(s["a"], "cash"), status=terminal,
                                opened_at=now, **{f"{terminal}_at": now})
-    params = [dtype(s["a"], "novation").pk] if "%s" in assignment else []
-    cause = refused(TRIGGER, None, _update(deal, assignment, params))
+    cause = refused(TRIGGER, None, _update(deal, assignment))
     assert "keeps its status" in str(cause)
-    # Its figures stay editable (later deal edits are not in Phase 1 and are not blocked here).
+    # Its figures stay editable.
     _update(deal, "projected_fee = 5")()
+
+
+@pytest.mark.pg
+@pytest.mark.django_db
+@pytest.mark.parametrize("terminal", ["cancelled", "closed"])
+def test_a_terminal_deal_may_change_its_type(s, terminal):
+    """D2.3b-1 (deals.0002): LEO lets the deal type change after cancel or close."""
+    now = timezone.now()
+    deal = Deal.objects.create(lead=s["lead"], deal_type=dtype(s["a"], "cash"), status=terminal,
+                               opened_at=now, **{f"{terminal}_at": now})
+    _update(deal, "deal_type_id = %s, deal_type_key = 'novation', buyer_price = 7, revenue = 8,"
+                  " under_contract_on = '2026-01-02'", [dtype(s["a"], "novation").pk])()
+    deal.refresh_from_db()
+    assert (deal.status, deal.deal_type_key, deal.buyer_price, deal.revenue) == (
+        terminal, "novation", Decimal("7.00"), Decimal("8.00"))
+    # The composite FK still ties the key to the type row.
+    refused(FOREIGN_KEY, "deals_deal_company_type_key_fk",
+            _update(deal, "deal_type_key = 'cash'"))
+
+
+@pytest.mark.pg
+@pytest.mark.django_db
+@pytest.mark.parametrize("column", ["buyer_price", "revenue"])
+def test_buyer_price_and_revenue_are_never_negative(s, column):
+    deal = Deal.objects.create(lead=s["lead"], deal_type=dtype(s["a"], "cash"))
+    refused(CHECK, f"deals_deal_{column}_non_negative", _update(deal, f"{column} = -1"))
 
 
 # --- two open deals for one lead at once ----------------------------------------------------
@@ -408,17 +432,25 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
     make_company("alpha")
     baseline = fingerprint()
     # D2.2c-2 Phase 2: leads.0005 (gate records) depends on deals.0001, so it reverses first.
+    # D2.3b-1: leads.0006 (Offer %) follows leads.0005 and deals.0002 (deal editing) follows deals.0001.
     dropped_tables = {"deals_deal", "leads_leadgaterecord"}
     dropped_keys = {"leads_note_company_lead_id_unique", "leads_history_company_lead_id_unique"}
+    dropped_columns = {("leads_lead", "offer_pct")}
     others = [t for t in table_names() if t not in dropped_tables]
-    assert planned(("deals", None)) == [("leads.0005_leadgaterecord", True), ("deals.0001_initial", True)]
+    assert planned(("deals", None)) == [
+        ("leads.0006_lead_offer_pct", True), ("leads.0005_leadgaterecord", True),
+        ("deals.0002_deal_editing", True), ("deals.0001_initial", True),
+    ]
     try:
         output = guarded_migrate("deals", "zero")
-        assert "Unapplying leads.0005_leadgaterecord" in output and "Unapplying deals.0001_initial" in output
+        for name in ("leads.0006_lead_offer_pct", "leads.0005_leadgaterecord", "deals.0002_deal_editing",
+                     "deals.0001_initial"):
+            assert f"Unapplying {name}" in output
         assert table_names() == others
         assert rows("SELECT count(*) FROM pg_proc WHERE proname = 'deals_deal_guard'") == [(0,)]
         assert shape(fingerprint()) == {
-            k: [i for i in v if i[0] not in dropped_tables and i[1] not in dropped_keys]
+            k: [i for i in v if i[0] not in dropped_tables and i[1] not in dropped_keys
+                and tuple(i[:2]) not in dropped_columns]
             for k, v in shape(baseline).items()
         }
         assert applied("deals") == []
@@ -426,9 +458,12 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
             "0001_initial", "0002_dealtype", "0003_option_identity_keys", "0004_handoffdefaults",  # 0004: H5
         ]
         assert "0005_leadgaterecord" not in applied("leads") and "0004_lead_board_live_idx" in applied("leads")
+        assert "0006_lead_offer_pct" not in applied("leads")
     finally:
         output = guarded_migrate()
-    assert "Applying deals.0001_initial" in output and "Applying leads.0005_leadgaterecord" in output
+    for name in ("deals.0001_initial", "deals.0002_deal_editing", "leads.0005_leadgaterecord",
+                 "leads.0006_lead_offer_pct"):
+        assert f"Applying {name}" in output
     assert fingerprint() == baseline and pending_forward() == []
 
 
@@ -436,6 +471,7 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
 @pytest.mark.django_db(transaction=True)
 def test_deals_0001_reverse_is_refused_while_a_deal_exists():
     a = make_company("alpha")
+    # No D2.3b-1 values, so deals.0002 (and leads.0006) reverse first and deals.0001 refuses.
     deal = Deal.objects.create(lead=make_lead(a), deal_type=dtype(a, "cash"))
     before = fingerprint()
     try:
@@ -447,6 +483,43 @@ def test_deals_0001_reverse_is_refused_while_a_deal_exists():
         guarded_migrate()
     assert fingerprint() == before and pending_forward() == []
     assert list(Deal.objects.values_list("pk", flat=True)) == [deal.pk]
+
+
+@pytest.mark.pg
+@pytest.mark.django_db(transaction=True)
+def test_deals_0002_reverse_is_refused_while_a_deal_holds_its_values():
+    a = make_company("alpha")
+    deal = Deal.objects.create(lead=make_lead(a), deal_type=dtype(a, "cash"), revenue=Decimal("1"))
+    before = fingerprint()
+    assert planned(("deals", "0001_initial")) == [("deals.0002_deal_editing", True)]
+    try:
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("deals", "0001")
+        assert "deals.0002" in str(refusal.value) and "1 deal(s)" in str(refusal.value)
+        assert applied("deals") == ["0001_initial", "0002_deal_editing"]
+    finally:
+        guarded_migrate()
+    assert fingerprint() == before and pending_forward() == []
+    assert Deal.objects.get(pk=deal.pk).revenue == Decimal("1.00")
+
+
+@pytest.mark.pg
+@pytest.mark.django_db(transaction=True)
+def test_leads_0006_reverse_is_refused_while_a_lead_holds_an_offer_pct():
+    a = make_company("alpha")
+    lead = make_lead(a)
+    Lead.objects.filter(pk=lead.pk).update(offer_pct=Decimal("65.125"))
+    before = fingerprint()
+    assert planned(("leads", "0005_leadgaterecord")) == [("leads.0006_lead_offer_pct", True)]
+    try:
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("leads", "0005")
+        assert "leads.0006" in str(refusal.value) and "1 lead(s)" in str(refusal.value)
+        assert "0006_lead_offer_pct" in applied("leads")
+    finally:
+        guarded_migrate()
+    assert fingerprint() == before and pending_forward() == []
+    assert Lead.objects.get(pk=lead.pk).offer_pct == Decimal("65.125")
 
 
 def shape(fp):

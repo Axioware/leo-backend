@@ -642,7 +642,9 @@ def test_a_cancelled_move_cancels_the_open_deal_and_keeps_the_seats(h):
     assert (deal.status, deal.version) == ("cancelled", 2) and deal.cancelled_at is not None
     assert deal.closed_at is None and deal.contract_price == Decimal("150000.00")  # the record is kept as it was
     assert seats_of(s["lead"]) == before_seats
-    assert res.json()["current_deal"] is None
+    # D2.3b-1 [LEO]: the cancelled Deal stays the lead's current Deal (it was hidden before).
+    current = res.json()["current_deal"]
+    assert (current["id"], current["status"]) == (str(deal.pk), "cancelled") and current["cancelled_at"]
     event = LeadEvent.objects.filter(lead_id=s["lead"], kind="stage_changed").order_by("-created_at").first()
     assert event.data["cancelled_deal"] == str(deal.pk)
     record = LeadGateRecord.objects.get(gate="cancelled", lead_id=s["lead"])
