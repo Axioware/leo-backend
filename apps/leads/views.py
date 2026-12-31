@@ -56,6 +56,16 @@ JSON bodies only. Errors are ``{"detail", "code"}`` (validation errors add ``fie
   409 duplicate_phone, with ``duplicates``: the matching leads the member may see (possibly none)
   409 version_conflict, with ``current_version``
   409 pre_operation_hold_off, move_form_unavailable, with ``gate`` {key, requires} (``gates``)
+
+Gated move submissions (D2.2c-2 Phase 2; ``editing.move_lead``, ``move_gates``): the move body may
+carry ``form`` (and ``request_id``, only with a form).
+  400 reason_not_allowed (top-level reason with a form), unknown_field (an unknown form key),
+      move_form_invalid with ``fields`` {"<field>": [{"code"}]}, invalid_request (request_id without form)
+  403 company_suspended (suspended while the move waited for the company lock)
+  409 move_form_required (a supported gate without its form), gate_mismatch (a form for another gate,
+      or for a move without one: ``gate`` null), both with ``gate`` {key, supported, requires}
+  409 request_id_conflict (the request id was used for another lead, actor or payload)
+  200 with ``Idempotent-Replay: true``: the same submission again; nothing was written
 """
 
 import uuid
@@ -76,9 +86,11 @@ from apps.access.views import ERROR
 from apps.common.drf import NoStoreMixin
 from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
+from apps.deals.models import Deal
 
 from . import contacts, editing, notes, scope, tags, timeline
 from .gates import MoveBlocked
+from .move_gates import MoveFormInvalid
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadTag
 from .serializers import (
     ActivityItemSerializer,
@@ -95,6 +107,7 @@ from .serializers import (
     LeadMoveSerializer,
     LeadUpdateSerializer,
     MoveBlockedSerializer,
+    MoveFormInvalidSerializer,
     NoteSerializer,
     NoteWriteSerializer,
     PersonUpdateSerializer,
@@ -109,7 +122,12 @@ NOT_FOUND_CODES = {
     "lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found",
     "contact_link_not_found", "contact_not_found",
 }
-CONFLICT_CODES = {"tag_name_taken", "contact_already_on_lead", "primary_contact_locked"}
+CONFLICT_CODES = {
+    "tag_name_taken", "contact_already_on_lead", "primary_contact_locked", "request_id_conflict",
+    # D2.2c-3 H3: the hand-off's state refusals.
+    "deal_already_open", "recontract_not_supported", "seat_already_held",
+}
+REPLAY_HEADER = "Idempotent-Replay"
 MAX_TAG_FILTER = 20
 CREATE_FIELDS = set(LeadCreateSerializer().fields)
 UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
@@ -128,8 +146,22 @@ class _LeadErrorsMixin:
         if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict)):
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, current_version=exc.current)
         if isinstance(exc, MoveBlocked):
-            gate = {"key": exc.gate.key, "requires": list(exc.gate.requires)}
-            return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, gate=gate)
+            gate = None
+            if exc.gate is not None:
+                gate = {"key": exc.gate.key, "requires": list(exc.gate.requires)}
+                if exc.show_supported:
+                    gate = {"key": exc.gate.key, "supported": exc.gate.supported, "requires": list(exc.gate.requires)}
+            extra = {}
+            if exc.stage is not None:
+                extra["stage"] = {
+                    "id": str(exc.stage.pk), "board": str(exc.stage.board_id), "key": exc.stage.key,
+                    "name": exc.stage.name, "manual_move": exc.stage.manual_move,
+                }
+            return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, gate=gate, **extra)
+        if isinstance(exc, MoveFormInvalid):
+            return _error(exc.messages[0], exc.code, status.HTTP_400_BAD_REQUEST, fields=exc.fields)
+        if isinstance(exc, editing.SeatAlreadyHeld):
+            return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, fields=exc.fields)
         if isinstance(exc, AccessDenied):
             return _error(exc.message, exc.code, status.HTTP_403_FORBIDDEN)
         if isinstance(exc, AccessValidationError):
@@ -163,6 +195,9 @@ def _detail(leads):
         Prefetch("property_links", queryset=LeadProperty.objects.select_related("property")),
         "seats",
         Prefetch("tag_links", queryset=LeadTag.objects.select_related("tag").order_by("tag__name")),
+        # D2.2c-3 H1: current_deal, one query for the open Deal with its type (no N+1).
+        Prefetch("deals", queryset=Deal.objects.filter(status=Deal.Status.OPEN).select_related("deal_type"),
+                 to_attr="open_deals"),
     )
 
 
@@ -351,11 +386,33 @@ class LeadMoveView(_LeadView):
 
     @extend_schema(
         request=LeadMoveSerializer,
-        responses={200: LeadDetailSerializer, 400: ERROR, 403: ERROR, 404: ERROR,
-                   409: OpenApiResponse(MoveBlockedSerializer, description="version_conflict or a refused move gate")},
+        parameters=[
+            OpenApiParameter(
+                REPLAY_HEADER, OpenApiTypes.STR, location=OpenApiParameter.HEADER, response=[200],
+                description='"true" when the response answers an earlier identical submission (same request_id); '
+                "nothing was written.",
+            ),
+        ],
+        responses={
+            200: LeadDetailSerializer,
+            400: OpenApiResponse(MoveFormInvalidSerializer, description="move_form_invalid (with fields), or another 400 code"),
+            403: ERROR, 404: ERROR,
+            409: OpenApiResponse(
+                MoveBlockedSerializer,
+                description="version_conflict, request_id_conflict, a refused move gate (move_form_unavailable, "
+                "pre_operation_hold_off), move_form_required, gate_mismatch, stage_automation_only "
+                "(an automation-only destination, with stage), or a refused Under Contract hand-off "
+                "(deal_already_open, recontract_not_supported, seat_already_held with fields)",
+            ),
+        },
     )
     def post(self, request, company_id, lead_id):
-        """Move the lead to a stage (on the same or another board). Moving to its own stage changes nothing."""
+        """
+        Move the lead to a stage (on the same or another board). Moving to its own stage changes nothing.
+        A move into Cold, Dead or Cancelled, and a Sales lead's move into the Under Contract board (the
+        hand-off: opens the Deal and fills Dispo / TC), needs its form (``form``); see GET move-forms/.
+        A move into Cancelled cancels the lead's open Deal and keeps its seats.
+        """
         body, error = _body(request, MOVE_FIELDS)
         if error:
             return error
@@ -363,10 +420,15 @@ class LeadMoveView(_LeadView):
         if error := _valid(serializer):
             return error
         data = serializer.validated_data
-        editing.move_lead(Actor.api(request.membership), request.company.pk,
-                          effective_permissions(request, request.tenant), lead_id, data["expected_version"],
-                          data["board"], data["stage"], data["reason"])
-        return _detail_response(lead_id)
+        result = editing.move_lead(
+            Actor.api(request.membership), request.company.pk, effective_permissions(request, request.tenant), lead_id,
+            data["expected_version"], data["board"], data["stage"], data["reason"],
+            form=data.get("form"), request_id=data.get("request_id"),
+        )
+        response = _detail_response(lead_id)
+        if result.replayed:
+            response[REPLAY_HEADER] = "true"
+        return response
 
 
 class _ArchiveView(_LeadView):

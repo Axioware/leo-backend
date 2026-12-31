@@ -19,6 +19,8 @@ from django.db.models.functions import Trim
 from apps.accounts.models import Company
 from apps.common.models import TimeStampedModel, UUIDModel, check_same_company
 
+from .automation import manual_move_allowed
+
 
 class Board(UUIDModel, TimeStampedModel):
     class Kind(models.TextChoices):
@@ -75,6 +77,11 @@ class Stage(UUIDModel, TimeStampedModel):
 
     def __str__(self):
         return self.name
+
+    @property
+    def manual_move(self):
+        """False for an automation-only stage (``automation``); reads ``board`` (select or prefetch it)."""
+        return manual_move_allowed(self.board.key, self.key)
 
     def save(self, *args, **kwargs):
         check_same_company(self, "board")

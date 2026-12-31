@@ -59,12 +59,25 @@ L1A_TABLES = {
     "contacts_contact", "contacts_contactpoint", "leads_lead", "leads_property", "leads_propertylien",
     "leads_leadcontact", "leads_leadproperty", "leads_leadseat", "leads_leadstagehistory", "leads_leadevent",
     "leads_leadnote", "leads_tag", "leads_leadtag", "leads_leadattribution", "leads_leadcounter",
+    "leads_leadgaterecord",  # D2.2c-2 Phase 2 (leads.0005; refuses to reverse while a record exists, none here)
 }
 L1A_APPS = ("pipelines", "sources", "contacts", "leads")
+# D2.2c-1: the move-form option tables (deal_settings.0001 depends on accounts.0003 only).
+# D2.2c-2 Phase 1: + deal types (deal_settings.0002), and deals (deals.0001: depends on leads.0001,
+# deal_settings.0002 and accounts.0003; it refuses to reverse while a deal exists, none here).
+DEAL_SETTINGS_TABLES = {
+    "deal_settings_movereason", "deal_settings_cancellationcategory", "deal_settings_cancellationreason",
+    "deal_settings_dealtype",
+    "deal_settings_handoffdefaults",  # D2.2c-3 H5 (deal_settings.0004: depends on accounts.0003)
+}
+DEALS_TABLES = {"deals_deal"}
 LEADS_FUNCTION = "leads_append_only"
-LEADS_TRIGGERS = ["leads_leadevent", "leads_leadstagehistory"]
+LEADS_TRIGGERS = ["leads_leadevent", "leads_leadgaterecord", "leads_leadstagehistory"]  # + D2.2c-2 Phase 2
 AVAILABILITY_LOG = "availability_availabilitychangelog"
 AVAILABILITY_FUNCTION = "availability_availabilitychangelog_append_only"
+# D2.2c-2 Phase 1: the deal-type and deal guards (refuse deletes; preserve deal history)
+DEAL_FUNCTIONS = ["deal_settings_dealtype_guard", "deals_deal_guard"]
+DEAL_TRIGGER_TABLES = ["deal_settings_dealtype", "deals_deal"]
 MEMBERSHIP = "accounts_companymembership"
 USER = "accounts_user"
 NO_VERIFIED = {USER: ["email_verified_at", "credentials_version"]}  # accounts.0004/0005 add them; reversing drops them
@@ -118,9 +131,9 @@ def test_rollback_and_reapply_access_0001(seeded):
         assert "Unapplying access.0001_initial" in output
         assert table_names() == sorted(unrelated)  # exactly the three tables are gone
         reduced = fingerprint()
-        # Only the append-only triggers of other apps (job-role log, availability, leads, teams) are left.
-        assert [f[0] for f in reduced["functions"]] == [JOB_ROLE_LOG_FUNCTION, AVAILABILITY_FUNCTION, LEADS_FUNCTION, TEAM_FUNCTION]
-        assert [t[0] for t in reduced["triggers"]] == [JOB_ROLE_LOG, AVAILABILITY_LOG, *LEADS_TRIGGERS, "teams_teamchangelog"]
+        # Only the triggers of other apps (job-role log, availability, deal types and deals, leads, teams) are left.
+        assert [f[0] for f in reduced["functions"]] == [JOB_ROLE_LOG_FUNCTION, AVAILABILITY_FUNCTION, *DEAL_FUNCTIONS, LEADS_FUNCTION, TEAM_FUNCTION]
+        assert [t[0] for t in reduced["triggers"]] == [JOB_ROLE_LOG, AVAILABILITY_LOG, *DEAL_TRIGGER_TABLES, *LEADS_TRIGGERS, "teams_teamchangelog"]
         assert shape(reduced) == shape(fingerprint(exclude_tables=ACCESS_TABLES))
         assert shape(reduced) == {
             k: [i for i in baseline[k] if i[0] not in ACCESS_TABLES] for k in SHAPE
@@ -143,9 +156,9 @@ def test_rollback_and_reapply_access_0001(seeded):
 def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert not connection.in_atomic_block
     baseline = fingerprint()
-    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES | {JOB_ROLE_LOG} | AVAILABILITY_TABLES | L1A_TABLES
+    gone = ACCESS_TABLES | ROLE_TABLES | TEAM_TABLES | INVITATION_TABLES | {JOB_ROLE_LOG} | AVAILABILITY_TABLES | L1A_TABLES | DEAL_SETTINGS_TABLES | DEALS_TABLES
     unrelated = [t for t in table_names() if t not in gone and t not in (MEMBERSHIP, USER, COMPANY)]
-    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations', 'availability', 'pipelines', 'sources', 'contacts', 'leads') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}', '{ACCOUNTS_7}')))"}
+    where = {"django_migrations": f"NOT (t.app IN ('access', 'teams', 'invitations', 'availability', 'pipelines', 'sources', 'contacts', 'leads', 'deal_settings', 'deals') OR (t.app = 'accounts' AND t.name IN ('{ACCOUNTS_3}', '{ACCOUNTS_4}', '{ACCOUNTS_5}', '{ACCOUNTS_6}', '{ACCOUNTS_7}')))"}
     records = data_snapshot(unrelated, where=where)
     companies = data_snapshot([COMPANY], without_columns=NO_CREATOR)
     memberships = data_snapshot([MEMBERSHIP], without_columns={MEMBERSHIP: ["access_level"]})
@@ -154,11 +167,14 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
     assert levels == {"admin": 1, "user": 2, "read_only": 1}
 
     assert planned(("accounts", ACCOUNTS_2)) == [
-        ("teams.0001_initial", True), ("leads.0004_lead_board_live_idx", True),
+        ("teams.0001_initial", True), ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
         ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("leads.0001_initial", True),
+        ("leads.0002_lead_created_by", True), ("deals.0001_initial", True), ("leads.0001_initial", True),
         ("sources.0001_initial", True),
         ("pipelines.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),
+        ("deal_settings.0004_handoffdefaults", True),  # D2.2c-3 H5
+        ("deal_settings.0003_option_identity_keys", True), ("deal_settings.0002_dealtype", True),
+        ("deal_settings.0001_initial", True),
         ("contacts.0002_contact_version_and_naming_rule", True),
         ("contacts.0001_initial", True), ("availability.0001_initial", True), (f"accounts.{ACCOUNTS_7}", True), (f"accounts.{ACCOUNTS_6}", True), (f"accounts.{ACCOUNTS_5}", True), (f"accounts.{ACCOUNTS_4}", True), (f"access.{ACCESS_4}", True), (f"access.{ACCESS_3}", True),
         (f"access.{ACCESS_2}", True), ("access.0001_initial", True), (f"accounts.{ACCOUNTS_3}", True),
@@ -197,6 +213,8 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
         assert applied("accounts") == ["0001_initial", ACCOUNTS_2] and applied("access") == []
         assert applied("availability") == []
         assert [applied(app) for app in L1A_APPS] == [[], [], [], []]
+        assert applied("deal_settings") == []
+        assert applied("deals") == []
     finally:
         output = guarded_migrate()
 

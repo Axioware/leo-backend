@@ -136,6 +136,10 @@ GATED = [
     (("active_leads", "due_dilligence"), "comping", ["asking_price", "timeframe", "underwriter"]),
     (("active_leads", "offer_ready"), "offer_ready", ["comps", "arv", "cash_mao", "novation_mao", "notes"]),
     (("active_leads", "offers_made"), "offers_made", ["deal_type", "offer_amount"]),
+]
+# D2.2c-2 Phase 2: supported gates; without their form the move is refused with move_form_required.
+# D2.2c-3 H3: the Under Contract hand-off too (the lead comes from a Sales board here).
+FORM_GATED = [
     (("under_contract", "under_contract"), "under_contract",
      ["deal_type", "contract_price", "projected_fee", "operation_rep", "tc"]),
     (("under_contract", "agent_needed"), "under_contract",
@@ -154,6 +158,18 @@ def test_gated_moves_are_refused_with_their_requirements(lead, target, key, requ
     assert res.status_code == 409, res.json()
     assert res.json()["code"] == "move_form_unavailable"
     assert res.json()["gate"] == {"key": key, "requires": requires}
+    row = Lead.objects.get(pk=s["lead"]["id"])
+    assert row.version == 1 and row.stage.key == "new_leads"
+    assert LeadStageHistory.objects.filter(lead_id=row.pk).count() == 1
+
+
+@pytest.mark.parametrize("target,key,requires", FORM_GATED)
+def test_supported_gates_without_their_form_are_refused(lead, target, key, requires):
+    s = lead
+    res = move(s, "admin", s["lead"]["id"], stage(s, *target), 1)
+    assert res.status_code == 409, res.json()
+    assert res.json()["code"] == "move_form_required"
+    assert res.json()["gate"] == {"key": key, "supported": True, "requires": requires}
     row = Lead.objects.get(pk=s["lead"]["id"])
     assert row.version == 1 and row.stage.key == "new_leads"
     assert LeadStageHistory.objects.filter(lead_id=row.pk).count() == 1
@@ -181,12 +197,17 @@ def test_moves_inside_gated_boards_and_into_ungated_operations_stages(lead):
     assert move(s, "admin", lead_id, stage(s, "closed", "closed"), 7).status_code == 200
 
 
-def test_a_supported_gate_lets_the_move_through(lead, monkeypatch):
-    """The registry is the switch: once a gate's form exists, marking it supported is all that changes."""
+def test_a_supported_gate_asks_for_its_form(lead, monkeypatch):
+    """
+    The registry is the switch: a supported gate is no longer move_form_unavailable, but a move
+    without its form is still refused (move_form_required). D2.2c-2 Phase 2 replaced "supported lets
+    the move through" with this; the forms themselves are tested in test_move_gates.py.
+    """
     s = lead
     monkeypatch.setitem(gates.STAGE_GATES, ("active_leads", "offers_made"),
                         gates.Gate("offers_made", ("deal_type", "offer_amount"), supported=True))
-    assert move(s, "admin", s["lead"]["id"], stage(s, "active_leads", "offers_made"), 1).status_code == 200
+    res = move(s, "admin", s["lead"]["id"], stage(s, "active_leads", "offers_made"), 1)
+    assert res.status_code == 409 and res.json()["code"] == "move_form_required"
 
 
 def test_failed_event_write_rolls_back_history_and_lead(lead, monkeypatch):

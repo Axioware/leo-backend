@@ -467,8 +467,12 @@ def test_query_count(enabled, me, django_assert_max_num_queries):
     # one bulk insert of the seven, the re-read that reports what was stored).
     # 45 from Stage L1a: +2 for the default boards and stages (one bulk insert each; the company is
     # new, so seed_new_company_boards needs no lock or read).
+    # 48 from D2.2c-1: +3 for the default move-form options (one bulk insert each of the cold and
+    # dead reasons, the cancellation categories and their reasons; no lock or read, likewise).
+    # 49 from D2.2c-2 Phase 1: +1 for the default deal types (one bulk insert; the company row is
+    # already locked by ensure_default_job_roles in the same transaction).
     client = jwt_client(me)
-    with django_assert_max_num_queries(45):
+    with django_assert_max_num_queries(49):
         assert create(client, {"name": "Mine"}).status_code == 201
 
 

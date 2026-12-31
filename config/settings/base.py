@@ -55,6 +55,8 @@ LOCAL_APPS = [
     "apps.sources",
     "apps.contacts",
     "apps.leads",
+    "apps.deal_settings",
+    "apps.deals",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -212,6 +214,17 @@ SPECTACULAR_SETTINGS = {
         "ContactRoleEnum": "apps.leads.constants.CONTACT_ROLES",
         # D2.0: the board kind now appears in two components (Board, BoardRef); keep its existing name.
         "BoardKindEnum": "apps.pipelines.models.Board.Kind",
+        # D2.2c-3 H5: the hand-off default names, in the removal preview and the removal result.
+        "HandoffDefaultEnum": ["dispo", "tc"],
+        # D2.2c-1: a move-form field's required and otherwise_required share one choice set.
+        "MoveFormRequirednessEnum": "apps.leads.move_form_serializers.REQUIREDNESS",
+        # D1a-2b: a stage's move restriction (the bare field name "code" would give "CodeEnum").
+        "MoveRestrictionCodeEnum": "apps.leads.gates.RESTRICTION_CODES",
+        # D2.2c-3 H1: LeadDetail.current_deal.status is a second "status" choice set, so name both
+        # (the company status keeps its existing name StatusEnum).
+        # Both serializers publish bare values (Company.Status.values, Deal.Status.values).
+        "StatusEnum": ["trial", "active", "suspended"],
+        "DealStatusEnum": ["open", "cancelled", "closed"],
     },
 }
 

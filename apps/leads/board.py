@@ -49,7 +49,7 @@ from apps.contacts.phones import normalize_phone
 from apps.pipelines.models import Board, Stage
 from apps.pipelines.services import visible_boards
 
-from . import scope
+from . import gates, move_forms, scope
 from .models import LeadContact, LeadProperty, LeadTag
 
 PAGE_SIZE = 50  # LEO: 50 cards load at first, then "Load more" (owner-confirmed); never reduced
@@ -236,6 +236,7 @@ class BoardContext:
     stages: list
     handoff_board: Board | None
     params: BoardParams
+    handoff_entry_stage: Stage | None = None  # the source board's first stage, where a hand-off lands
 
     def leads(self):
         return matching_leads(self.company_id, self.membership_id, self.lead_scope, self.params.filters)
@@ -250,13 +251,19 @@ def load_board(company_id, membership_id, effective, board_id, params):
     board = visible_boards(company_id, effective).filter(pk=board_id).first()
     if board is None:
         raise AccessValidationError("board_not_found", "No such board.")
-    stages = list(Stage.objects.filter(board=board).order_by("position", "name"))
     handoff_board = None
     if (board.kind, board.key) == HANDOFF_HOST:
         # Approved: the hand-off needs pipeline_sales.view only, which seeing this board proves.
         kind, key = HANDOFF_SOURCE
         handoff_board = Board.objects.filter(company_id=company_id, kind=kind, key=key).first()
-    return BoardContext(company_id, membership_id, scope.scope_of(effective), board, stages, handoff_board, params)
+    # ONE stage query for this board and, on the hand-off host, the hand-off source board too.
+    board_ids = [board.pk] + ([handoff_board.pk] if handoff_board else [])
+    all_stages = list(Stage.objects.filter(board_id__in=board_ids).order_by("position", "name"))
+    stages = [st for st in all_stages if st.board_id == board.pk]
+    entry = next((st for st in all_stages if handoff_board and st.board_id == handoff_board.pk), None)
+    return BoardContext(
+        company_id, membership_id, scope.scope_of(effective), board, stages, handoff_board, params, entry,
+    )
 
 
 # --- the cursor -----------------------------------------------------------------------------
@@ -311,6 +318,30 @@ def _page(ctx, column, rows):
     return cards, (encode_cursor(ctx, column, cards[-1]) if has_more else None)
 
 
+def _column_gates(board, stage):
+    """
+    D2.2c-1 gate hints for one column, from ``gates.gate_into`` (no query). Informational only:
+    the move service decides. ``move_gate``: moving here from another column of this board;
+    ``entry_gate``: moving here from another board (the lead page's stage picker).
+    """
+    return {
+        "move_gate": move_forms.hint(gates.gate_into(board.key, stage.key, cross_board=False)),
+        "entry_gate": move_forms.hint(gates.gate_into(board.key, stage.key, cross_board=True)),
+    }
+
+
+def _handoff_gate(ctx):
+    """
+    D2.2c-1 hand-off hint, from ``gates.gate_into`` like every other hint (no query). A hand-off moves
+    the lead from this board onto the source board's first stage ([LEO] "after the handoff the deal is
+    in Operations, Under Contract"), so the hint is the gate of entering that stage from another
+    board. There is no ``move_gate``: the hand-off column is not a stage of this board.
+    """
+    if ctx.handoff_entry_stage is None:
+        return None
+    return move_forms.hint(gates.gate_into(ctx.handoff_board.key, ctx.handoff_entry_stage.key, cross_board=True))
+
+
 def overview(ctx, prepare):
     """
     Everything the board page needs in one response: tabs with counts, every column with its full
@@ -357,6 +388,7 @@ def overview(ctx, prepare):
         columns.append({
             "id": stage.pk, "key": stage.key, "name": stage.name, "color": stage.color, "position": stage.position,
             "count": per_stage.get(stage.pk, 0), "cards": cards, "next_cursor": cursor,
+            **_column_gates(ctx.board, stage),
         })
     handoff = None
     if ctx.handoff_board is not None:
@@ -364,6 +396,7 @@ def overview(ctx, prepare):
         handoff = {
             "id": HANDOFF, "name": ctx.handoff_board.name, "source_board": ctx.handoff_board,
             "count": handoff_count, "cards": cards, "next_cursor": cursor,
+            "entry_gate": _handoff_gate(ctx),
         }
     tabs = [
         {"id": b.pk, "key": b.key, "name": b.name, "kind": b.kind, "position": b.position, "count": per_board.get(b.pk, 0)}

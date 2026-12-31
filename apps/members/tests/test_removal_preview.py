@@ -35,7 +35,8 @@ pytestmark = pytest.mark.django_db
 SYSTEM = Actor.system()
 PREVIEW_KEYS = {"member", "blockers", "holdings", "not_yet_supported", "handover_options", "version"}
 MEMBER_KEYS = {"id", "first_name", "last_name", "email", "access_level", "account_active", "joined_at"}
-HOLDING_KEYS = {"teams", "job_roles", "overrides", "sent_invitations", "deals", "phone_lines", "report_credit"}
+HOLDING_KEYS = {"teams", "job_roles", "overrides", "sent_invitations", "handoff_defaults", "deals", "phone_lines",
+                "report_credit"}  # handoff_defaults: D2.2c-3 H5
 INVITATION_KEYS = {"id", "email", "access_level", "expires_at"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -411,9 +412,9 @@ def test_the_query_count_does_not_grow_with_holdings(svc):
     assert data["version"] == removal.removal_version(
         svc["admin2"], removal.holdings(removal.removable_member(svc["c1"].pk, svc["admin2"].pk))
     )
-    # Measured on SQLite: 7 (authentication, tenant, target, teams, job roles, overrides,
-    # invitations), plus 1 for the invitations' job roles when there are invitations.
-    assert empty <= 7
+    # Measured on SQLite: 8 (authentication, tenant, target, teams, job roles, overrides,
+    # invitations, hand-off defaults [H5]), plus 1 for the invitations' job roles when there are invitations.
+    assert empty <= 8
     assert full == empty + 1
 
 

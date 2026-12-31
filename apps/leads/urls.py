@@ -1,8 +1,8 @@
-"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1, D2.0)."""
+"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1, D2.0, D2.2c-1)."""
 
 from django.urls import path
 
-from .board_views import BoardColumnCardsView, BoardHandoffCardsView, BoardOverviewView
+from .board_views import BoardColumnCardsView, BoardHandoffCardsView, BoardOverviewView, MoveFormsView
 from .views import (
     LeadActivityView,
     LeadArchiveView,
@@ -43,4 +43,6 @@ urlpatterns = [
     path("boards/<uuid:board_id>/columns/handoff/cards/", BoardHandoffCardsView.as_view(), name="board-handoff-cards"),
     path("boards/<uuid:board_id>/columns/<uuid:stage_id>/cards/", BoardColumnCardsView.as_view(),
          name="board-column-cards"),
+    # D2.2c-1 move-form definitions (read only)
+    path("move-forms/", MoveFormsView.as_view(), name="move-forms"),
 ]

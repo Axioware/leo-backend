@@ -6,6 +6,10 @@ test mode; every migrate is target-verified by ``guarded_migrate``.
 L1b-4a.1 added leads.0003 (contact roles, side, label): a rollback below 0003 first reverses it (its
 own guard passes here: only seller links, no side or label), so these tests leave those two columns
 out of their snapshots. leads.0003 / contacts.0002 have their own tests (``test_pg_contact_migrations``).
+
+D2.2c-2 Phase 1 added deals.0001 (depends on leads.0001): reversing leads to zero reverses it just
+before leads.0001. It refuses while any deal exists (``test_reverse_stops_at_deals_0001_while_a_deal_exists``);
+with no deal it drops ``deals_deal``, so these snapshots leave that table out.
 """
 
 import pytest
@@ -22,8 +26,10 @@ pytestmark = [pytest.mark.pg, pytest.mark.django_db(transaction=True)]
 LEADS_TABLES = {
     "leads_lead", "leads_property", "leads_propertylien", "leads_leadcontact", "leads_leadproperty",
     "leads_leadseat", "leads_leadstagehistory", "leads_leadevent", "leads_leadnote", "leads_tag",
-    "leads_leadtag", "leads_leadattribution", "leads_leadcounter",
+    "leads_leadtag", "leads_leadattribution", "leads_leadcounter", "leads_leadgaterecord",
 }
+DEALS_TABLES = {"deals_deal"}  # D2.2c-2 Phase 1: deals.0001 depends on leads.0001
+GATE_TABLES = {"leads_leadgaterecord"}  # D2.2c-2 Phase 2: leads.0005, the first to reverse
 
 
 def applied(app):
@@ -43,42 +49,51 @@ def test_dependencies_are_minimal():
     assert disk[("leads", "0003_leadcontact_roles_side_label")].dependencies == [("leads", "0002_lead_created_by")]
     assert disk[("leads", "0004_lead_board_live_idx")].dependencies == [("leads", "0003_leadcontact_roles_side_label")]
     assert disk[("contacts", "0002_contact_version_and_naming_rule")].dependencies == [("contacts", "0001_initial")]
+    # D2.2c-2 Phase 2: gate records need the board index migration, deals and the option identity keys.
+    gate_deps = set(disk[("leads", "0005_leadgaterecord")].dependencies)
+    assert {("leads", "0004_lead_board_live_idx"), ("deals", "0001_initial"),
+            ("deal_settings", "0003_option_identity_keys")} <= gate_deps
+    assert {d[0] for d in gate_deps} == {"leads", "deals", "deal_settings", "accounts"}  # + the user model only
 
 
 def test_reverse_and_reapply_while_empty(crm):
     assert not connection.in_atomic_block
     assert set(table_names()) >= LEADS_TABLES
     baseline = fingerprint()
-    others = [t for t in table_names() if t not in LEADS_TABLES]
-    where = {"django_migrations": "t.app <> 'leads'"}
+    others = [t for t in table_names() if t not in LEADS_TABLES | DEALS_TABLES]
+    where = {"django_migrations": "t.app NOT IN ('leads', 'deals')"}
     records = data_snapshot(others, where=where)
     assert planned(("leads", None)) == [
-        ("leads.0004_lead_board_live_idx", True), ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("leads.0001_initial", True),
+        ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
+        ("leads.0003_leadcontact_roles_side_label", True),
+        ("leads.0002_lead_created_by", True), ("deals.0001_initial", True), ("leads.0001_initial", True),
     ]
     try:
         output = guarded_migrate("leads", "zero")
+        assert "Unapplying leads.0005_leadgaterecord" in output
         assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
         assert "Unapplying leads.0002_lead_created_by" in output and "Unapplying leads.0001_initial" in output
+        assert "Unapplying deals.0001_initial" in output
         assert table_names() == sorted(others)
-        assert rows("SELECT count(*) FROM pg_proc WHERE proname = 'leads_append_only'") == [(0,)]
+        assert rows("SELECT count(*) FROM pg_proc WHERE proname IN ('leads_append_only', 'deals_deal_guard')") == [(0,)]
         assert data_snapshot(others, where=where) == records  # boards, vendors, contacts untouched
-        assert applied("leads") == []
+        assert applied("leads") == [] and applied("deals") == []
     finally:
         output = guarded_migrate()
     assert "Applying leads.0001_initial" in output and "Applying leads.0002_lead_created_by" in output
     assert "Applying leads.0003_leadcontact_roles_side_label" in output
-    assert "Applying leads.0004_lead_board_live_idx" in output
+    assert "Applying leads.0004_lead_board_live_idx" in output and "Applying deals.0001_initial" in output
+    assert "Applying leads.0005_leadgaterecord" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(others, where=where) == records
 
 
 def test_reverse_is_refused_once_activity_exists(crm):
     """
-    A system-created lead records no creator, so 0004 (index only), 0003 and 0002 reverse (Django
-    commits each migration on its own); then leads.0001's guard refuses, keeping every lead table
-    and row. Reapplying 0002, 0003 and 0004 restores the exact schema.
+    A system-created lead records no creator, so 0005 (no gate record), 0004 (index only), 0003 and 0002 reverse (Django
+    commits each migration on its own), and so does deals.0001 (no deal exists); then leads.0001's
+    guard refuses, keeping every lead table and row. Reapplying restores the exact schema.
     """
     from apps.access.actors import Actor
     from apps.access.resolver import get_effective
@@ -87,21 +102,23 @@ def test_reverse_is_refused_once_activity_exists(crm):
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]),
                          services.NewLead(first_name="Intake", phone="(312) 555-0142"))
     before = fingerprint()
-    keep = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx'))"}
+    keep = {"django_migrations": "NOT (t.app = 'deals' OR (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord')))"}
     dropped = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
-    records = data_snapshot(table_names(), where=keep, without_columns=dropped)
+    kept = [t for t in table_names() if t not in DEALS_TABLES | GATE_TABLES]
+    records = data_snapshot(kept, where=keep, without_columns=dropped)
     try:
         with pytest.raises(IrreversibleError) as refusal:
             guarded_migrate("leads", "zero")
         assert "leads.0001" in str(refusal.value) and "append-only rows exist" in str(refusal.value)
-        assert applied("leads") == ["0001_initial"]
-        assert set(table_names()) >= LEADS_TABLES
-        assert data_snapshot(table_names(), where=keep, without_columns=dropped) == records
+        assert applied("leads") == ["0001_initial"] and applied("deals") == []
+        assert set(table_names()) >= LEADS_TABLES - GATE_TABLES and not set(table_names()) & (DEALS_TABLES | GATE_TABLES)
+        assert data_snapshot(kept, where=keep, without_columns=dropped) == records
     finally:
         guarded_migrate()
     assert fingerprint() == before and pending_forward() == []
     assert applied("leads") == [
         "0001_initial", "0002_lead_created_by", "0003_leadcontact_roles_side_label", "0004_lead_board_live_idx",
+        "0005_leadgaterecord",
     ]
     assert Lead.objects.count() == 1
 
@@ -113,13 +130,14 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
 
     services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]), services.NewLead(first_name="Intake"))
     baseline = fingerprint()
-    others = [t for t in table_names() if t not in ("leads_lead", "leads_leadcontact")]
-    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx'))"}
+    others = [t for t in table_names() if t not in {"leads_lead", "leads_leadcontact"} | GATE_TABLES]
+    where = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord'))"}
     records = data_snapshot(others, where=where)
     narrowed = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
     leads = data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed)
     try:
         output = guarded_migrate("leads", "0001")
+        assert "Unapplying leads.0005_leadgaterecord" in output
         assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
         assert "Unapplying leads.0002_lead_created_by" in output
@@ -131,7 +149,7 @@ def test_0002_reverses_and_reapplies_while_no_creator_is_recorded(crm):
     finally:
         output = guarded_migrate()
     assert "Applying leads.0002_lead_created_by" in output and "Applying leads.0003_leadcontact_roles_side_label" in output
-    assert "Applying leads.0004_lead_board_live_idx" in output
+    assert "Applying leads.0004_lead_board_live_idx" in output and "Applying leads.0005_leadgaterecord" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(["leads_lead", "leads_leadcontact"], without_columns=narrowed) == leads
 
@@ -144,7 +162,7 @@ def test_0002_reverse_is_refused_while_a_creator_is_recorded(crm):
     assert LeadEvent.objects.exists() and LeadStageHistory.objects.exists()
     baseline = fingerprint()
     try:
-        guarded_migrate("leads", "0002")  # 0004 (index) and 0003 reverse first (seller link only, no side / label)
+        guarded_migrate("leads", "0002")  # 0005 (no gate record), 0004 (index) and 0003 reverse first (seller link only, no side / label)
         before = fingerprint()
         records = data_snapshot(table_names())
         with pytest.raises(IrreversibleError) as refusal:
@@ -155,3 +173,77 @@ def test_0002_reverse_is_refused_while_a_creator_is_recorded(crm):
     finally:
         guarded_migrate()
     assert fingerprint() == baseline and pending_forward() == []
+
+
+def test_reverse_stops_at_deals_0001_while_a_deal_exists(crm):
+    """
+    D2.2c-2 Phase 1: with a deal recorded, leads.0005, 0004, 0003 and 0002 reverse, then deals.0001's guard
+    refuses before dropping anything: the deal, every lead table and leads.0001 stay. Reapplying
+    restores the exact schema.
+    """
+    from apps.access.actors import Actor
+    from apps.access.resolver import get_effective
+    from apps.deal_settings.defaults import ensure_default_deal_types
+    from apps.deal_settings.models import DealType
+    from apps.deals.models import Deal
+    from apps.leads import services
+
+    created = services.create_lead(Actor.system(), crm["c1"].pk, get_effective(crm["admin"]),
+                                   services.NewLead(first_name="Intake", phone="(312) 555-0142"))
+    ensure_default_deal_types(crm["c1"])
+    deal = Deal.objects.create(lead=created.lead, deal_type=DealType.objects.get(company=crm["c1"], key="cash"))
+    before = fingerprint()
+    keep = {"django_migrations": "NOT (t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord'))"}
+    dropped = {"leads_lead": ["created_by_id"], "leads_leadcontact": ["side", "label"]}
+    kept = [t for t in table_names() if t not in GATE_TABLES]
+    records = data_snapshot(kept, where=keep, without_columns=dropped)
+    try:
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("leads", "zero")
+        assert "deals.0001" in str(refusal.value) and "1 deal(s) exist" in str(refusal.value)
+        assert applied("leads") == ["0001_initial"] and applied("deals") == ["0001_initial"]
+        assert set(table_names()) >= (LEADS_TABLES - GATE_TABLES) | DEALS_TABLES
+        assert not set(table_names()) & GATE_TABLES
+        assert data_snapshot(kept, where=keep, without_columns=dropped) == records
+    finally:
+        guarded_migrate()
+    assert fingerprint() == before and pending_forward() == []
+    assert list(Deal.objects.values_list("pk", flat=True)) == [deal.pk]
+
+
+def test_reverse_stops_at_leads_0005_while_a_gate_record_exists(crm):
+    """
+    D2.2c-2 Phase 2: a lead moved to Cold Leads through its form leaves a gate record, so leads.0005's
+    guard (the last forward operation, the first in reverse) refuses before anything is dropped: the
+    record, its table, the two identity keys it rests on and every lead row stay, and leads.0005 stays
+    applied. Reapplying is a no-op that restores the exact schema.
+    """
+    from apps.access.actors import Actor
+    from apps.access.resolver import get_effective
+    from apps.deal_settings.defaults import ensure_default_move_options
+    from apps.deal_settings.models import MoveReason
+    from apps.leads import editing, services
+    from apps.leads.models import LeadGateRecord
+    from apps.pipelines.models import Stage
+
+    admin = crm["admin"]
+    ensure_default_move_options(crm["c1"])
+    lead = services.create_lead(Actor.api(admin), admin.company_id, get_effective(admin),
+                                services.NewLead(first_name="Pat")).lead
+    cold = Stage.objects.get(company=crm["c1"], board__key="cold_leads", key="unresponsive")
+    reason = MoveReason.objects.get(company=crm["c1"], kind="cold", key="low_equity")
+    editing.move_lead(Actor.api(admin), admin.company_id, get_effective(admin), lead.pk, 1, cold.board_id, cold.pk,
+                      "", form={"gate": "cold", "reason": str(reason.pk)})
+    record = LeadGateRecord.objects.get(lead=lead)
+    before = fingerprint()
+    records = data_snapshot(table_names())
+    try:
+        with pytest.raises(IrreversibleError) as refusal:
+            guarded_migrate("leads", "0004")
+        assert "leads.0005" in str(refusal.value) and "1 gate record(s) exist" in str(refusal.value)
+        assert fingerprint() == before and data_snapshot(table_names()) == records
+        assert applied("leads")[-1] == "0005_leadgaterecord"
+    finally:
+        guarded_migrate()
+    assert fingerprint() == before and pending_forward() == []
+    assert list(LeadGateRecord.objects.values_list("pk", flat=True)) == [record.pk]

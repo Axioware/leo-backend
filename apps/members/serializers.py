@@ -59,6 +59,10 @@ class HoldingsSerializer(serializers.Serializer):
     job_roles = HeldJobRoleSerializer(many=True, read_only=True)
     overrides = HeldOverrideSerializer(many=True, read_only=True)
     sent_invitations = SentInvitationSerializer(many=True, read_only=True)
+    handoff_defaults = serializers.ListField(
+        child=serializers.ChoiceField(choices=["dispo", "tc"]), read_only=True,
+        help_text="The company hand-off defaults this member is configured as (D2.2c-3 H5); removal clears them.",
+    )
     deals = serializers.JSONField(read_only=True, allow_null=True, help_text="Always null: not tracked yet.")
     phone_lines = serializers.JSONField(read_only=True, allow_null=True, help_text="Always null: not tracked yet.")
     report_credit = serializers.JSONField(read_only=True, allow_null=True, help_text="Always null: not tracked yet.")
@@ -129,6 +133,10 @@ class RemovalResultSerializer(serializers.Serializer):
     invitations_taken_over = serializers.ListField(
         child=serializers.UUIDField(), read_only=True,
         help_text="Pending invitations this member had sent, now yours (empty for revoke).",
+    )
+    handoff_defaults_cleared = serializers.ListField(
+        child=serializers.ChoiceField(choices=["dispo", "tc"]), read_only=True,
+        help_text="The company hand-off defaults that named this member, now cleared (D2.2c-3 H5).",
     )
 
     @extend_schema_field({"type": "string", "description": 'Always "removed".'})

@@ -6,6 +6,9 @@ Stage D2.0: the Kanban board read endpoints, under /api/v1/companies/{company_id
                                                                  cards, the hand-off, header total
   GET boards/{board_id}/columns/{stage_id}/cards/   leads.view   the next 50 cards of one column
   GET boards/{board_id}/columns/handoff/cards/      leads.view   the next 50 hand-off cards
+  GET move-forms/                                   leads.view   D2.2c-1: every move gate, whether
+                                                                 it is supported and its form
+                                                                 definition (read only)
 
 The board must be one the member may see (Sales boards ``pipeline_sales.view``, Operations boards
 ``pipeline_operations.view``); otherwise 404 ``board_not_found``. Cards and counts come from
@@ -37,8 +40,9 @@ from apps.access.drf_permissions import effective_permissions
 from apps.access.exceptions import AccessValidationError
 from apps.access.views import ERROR
 
-from . import board
+from . import board, move_forms
 from .board_serializers import BoardViewSerializer, ColumnPageSerializer
+from .move_form_serializers import MoveFormsSerializer
 from .views import _LeadView, _cards
 
 
@@ -96,3 +100,18 @@ class BoardHandoffCardsView(_BoardView):
         """The next 50 hand-off cards (the Operations deals shown on Sales Active Leads), after ``cursor``."""
         ctx = self.context(request, board_id, cursor_allowed=True)
         return Response(ColumnPageSerializer(board.column_page(ctx, board.HANDOFF, _prepare)).data)
+
+
+class MoveFormsView(_LeadView):
+    """D2.2c-1: the move-form definitions. Read only; the move endpoint stays the authority."""
+
+    permission_required = {"get": "leads.view"}
+
+    @extend_schema(responses={200: MoveFormsSerializer, 403: ERROR, 404: ERROR})
+    def get(self, request, company_id):
+        """
+        Every move gate: ``supported`` (the move endpoint accepts it), the 409 ``refusal_code``
+        while it does not, and its form definition, or null when none is published. Options are
+        the company's enabled ones, in order. Requiredness ``unknown`` is unresolved LEO behaviour.
+        """
+        return Response(MoveFormsSerializer(move_forms.definitions(request.company.pk)).data)

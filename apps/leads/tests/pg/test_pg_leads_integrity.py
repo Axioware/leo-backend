@@ -107,6 +107,7 @@ def test_append_only_triggers_exist():
     )
     assert found == [
         ("leads_leadevent", "leads_leadevent_append_only_trg", "leads_append_only"),
+        ("leads_leadgaterecord", "leads_leadgaterecord_append_only_trg", "leads_append_only"),  # D2.2c-2 Phase 2
         ("leads_leadstagehistory", "leads_leadstagehistory_append_only_trg", "leads_append_only"),
     ]
 

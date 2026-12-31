@@ -4,6 +4,7 @@ from rest_framework import serializers
 
 from apps.pipelines.models import Board
 
+from .move_form_serializers import GateHintSerializer
 from .serializers import LeadCardSerializer
 
 
@@ -38,6 +39,12 @@ class BoardColumnSerializer(serializers.Serializer):
     count = serializers.IntegerField(help_text="All matching leads in the column, not the loaded page.")
     cards = BoardCardSerializer(many=True)
     next_cursor = serializers.CharField(allow_null=True, help_text="Pass to the column endpoint for the next 50.")
+    move_gate = GateHintSerializer(
+        allow_null=True, help_text="Hint only: the gate of a move here from another column of this board; null: none.",
+    )
+    entry_gate = GateHintSerializer(
+        allow_null=True, help_text="Hint only: the gate of a move here from another board; null: none.",
+    )
 
 
 class HandoffColumnSerializer(serializers.Serializer):
@@ -47,6 +54,10 @@ class HandoffColumnSerializer(serializers.Serializer):
     count = serializers.IntegerField(help_text="All matching leads on the Operations source board.")
     cards = BoardCardSerializer(many=True, help_text="Each card's board and stage are its current Operations ones.")
     next_cursor = serializers.CharField(allow_null=True)
+    entry_gate = GateHintSerializer(
+        allow_null=True,
+        help_text="Hint only: the gate of a hand-off, a move from another board onto the source board's first stage.",
+    )
 
 
 class SortOptionSerializer(serializers.Serializer):

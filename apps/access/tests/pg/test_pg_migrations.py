@@ -35,7 +35,11 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     # 27 of ours + accounts.0004-0007 + authn.0001-0002 + invitations.0002 + 12 of the JWT blacklist
     # + availability.0001 (Stage 11.4) + pipelines, sources, contacts and leads 0001, leads 0002 (L1a)
     # + contacts.0002 and leads.0003 (L1b-4a.1) + leads.0004 (D2.0 board index)
-    assert len(on_disk) == 55
+    # + deal_settings.0001 (D2.2c-1 move-form options)
+    # + deal_settings.0002 and deals.0001 (D2.2c-2 Phase 1 deal types and deals)
+    # + deal_settings.0003 and leads.0005 (D2.2c-2 Phase 2 option identity keys and gate records)
+    # + deal_settings.0004 (D2.2c-3 H5 hand-off defaults)
+    assert len(on_disk) == 61
     assert pending_forward() == []
 
 
@@ -56,6 +60,15 @@ def test_application_order_respects_the_dependencies():
     assert at("contacts.0001_initial") < at("contacts.0002_contact_version_and_naming_rule")  # L1b-4a.1
     assert at("leads.0002_lead_created_by") < at("leads.0003_leadcontact_roles_side_label")  # L1b-4a.1
     assert at("leads.0003_leadcontact_roles_side_label") < at("leads.0004_lead_board_live_idx")  # D2.0
+    assert at(f"accounts.{ACCOUNTS_3}") < at("deal_settings.0001_initial")  # D2.2c-1
+    assert at("deal_settings.0001_initial") < at("deal_settings.0002_dealtype")  # D2.2c-2 Phase 1
+    for dependency in ("leads.0001_initial", "deal_settings.0002_dealtype", f"accounts.{ACCOUNTS_3}"):
+        assert at(dependency) < at("deals.0001_initial")
+    assert at("deal_settings.0002_dealtype") < at("deal_settings.0003_option_identity_keys")  # D2.2c-2 Phase 2
+    for dependency in ("leads.0004_lead_board_live_idx", "deals.0001_initial", "deal_settings.0003_option_identity_keys"):
+        assert at(dependency) < at("leads.0005_leadgaterecord")
+    for dependency in ("deal_settings.0003_option_identity_keys", f"accounts.{ACCOUNTS_3}"):  # D2.2c-3 H5
+        assert at(dependency) < at("deal_settings.0004_handoffdefaults")
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():
@@ -70,7 +83,11 @@ def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations
     names = table_names()
     # 14 + 3 access + 3 teams + 2 invitations + 2 authn + 2 blacklist + job-role log + 4 availability
     # + Stage L1a: 2 pipelines + 3 sources + 2 contacts + 13 leads
-    assert len(names) == 51
+    # + D2.2c-1: 3 deal_settings (move-form options)
+    # + D2.2c-2 Phase 1: deal_settings_dealtype and deals_deal
+    # + D2.2c-2 Phase 2: leads_leadgaterecord
+    # + D2.2c-3 H5: deal_settings_handoffdefaults
+    assert len(names) == 58
     assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
     assert [t for t in names if t.startswith("availability_")] == [
         "availability_availabilitychangelog", "availability_memberavailability",
@@ -80,12 +97,17 @@ def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations
         "contacts_contact", "contacts_contactpoint", "pipelines_board", "pipelines_stage",
         "sources_channel", "sources_source", "sources_vendor",
     ]
-    assert len([t for t in names if t.startswith("leads_")]) == 13
+    assert len([t for t in names if t.startswith("leads_")]) == 14  # D2.2c-2 Phase 2: + leads_leadgaterecord
+    assert [t for t in names if t.startswith("deal_settings_")] == [
+        "deal_settings_cancellationcategory", "deal_settings_cancellationreason", "deal_settings_dealtype",
+        "deal_settings_handoffdefaults", "deal_settings_movereason",
+    ]
+    assert [t for t in names if t.startswith("deals_")] == ["deals_deal"]
 
 
 def test_no_application_data_was_created_by_migrating():
     for model in apps.get_models(include_auto_created=True):
-        if model._meta.app_label in {"accounts", "access", "teams", "invitations", "availability", "pipelines", "sources", "contacts", "leads"}:
+        if model._meta.app_label in {"accounts", "access", "teams", "invitations", "availability", "pipelines", "sources", "contacts", "leads", "deal_settings", "deals"}:
             assert rows(f'SELECT count(*) FROM "{model._meta.db_table}"') == [(0,)], model
     assert rows(
         "SELECT count(*) FROM auth_permission WHERE codename = 'operate_company_access'"

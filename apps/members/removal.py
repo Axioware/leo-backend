@@ -15,7 +15,9 @@ What a member can hold in the backend today:
   * team links;
   * job roles (active or not);
   * stored permission overrides;
-  * pending invitations they sent.
+  * pending invitations they sent;
+  * being the company's default Dispo and / or default TC (D2.2c-3 H5, ``handoff_defaults``:
+    ``["dispo"]``, ``["tc"]``, ``["dispo", "tc"]`` or ``[]``). Removal clears them.
 
 Deals, phone lines and report credit do not exist yet (``NOT_YET_SUPPORTED``). The preview shows
 them as ``null``, meaning "not tracked", which is different from "holds none".
@@ -31,7 +33,9 @@ object holds everything that changes what removal does or what the handover offe
   * each stored override: code, effect, value;
   * each pending, unexpired invitation they sent: id, email, access level, stored permissions,
     job role ids, expiry. A resend changes the expiry and the inviter, so it is seen. A revoke,
-    an acceptance or expiry drops the invitation from the set.
+    an acceptance or expiry drops the invitation from the set;
+  * the hand-off defaults naming this member (H5; scheme ``removal-v2``). Setting or clearing a
+    default takes the company row first too (``apps.deal_settings.handoff``).
 
 Every writer of that state takes the company row lock first (access services, job roles, teams,
 invitations), so under that lock the version is stable. The confirming request (Phase 2)
@@ -64,11 +68,12 @@ from apps.access.models import MembershipPermission
 from apps.access.services import set_membership_status
 from apps.accounts.models import Company, CompanyMembership, MembershipJobRole
 from apps.common.retry import retry_on_deadlock
+from apps.deal_settings import handoff as handoff_defaults
 from apps.invitations.models import Invitation, InvitationJobRole
 from apps.invitations.services import resend_invitation, revoke_invitation
 from apps.teams.models import Team, TeamMembership
 
-VERSION_SCHEME = "removal-v1"
+VERSION_SCHEME = "removal-v2"  # v2 (D2.2c-3 H5): + handoff_defaults
 NOT_YET_SUPPORTED = ("deals", "phone_lines", "report_credit")
 SENT_INVITATION_OPTIONS = ("revoke", "take_over")  # D3
 
@@ -89,8 +94,8 @@ def removable_member(company_id, membership_id):
 def holdings(target, *, now=None):
     """
     What ``target`` holds in its company, as plain data. A fixed number of queries, whatever the
-    size: four (teams, job roles, overrides, invitations), plus one for the invitations' job roles
-    when there are pending invitations.
+    size: five (teams, job roles, overrides, invitations, hand-off defaults), plus one for the
+    invitations' job roles when there are pending invitations.
     ``now`` decides which invitations are still pending (default: the current time).
     """
     now = now or timezone.now()
@@ -138,7 +143,10 @@ def holdings(target, *, now=None):
     for row in invitations:
         row["job_role_ids"] = sorted(roles_of[row["id"]], key=str)
 
-    return {"teams": teams, "job_roles": job_roles, "overrides": overrides, "sent_invitations": invitations}
+    return {
+        "teams": teams, "job_roles": job_roles, "overrides": overrides, "sent_invitations": invitations,
+        "handoff_defaults": handoff_defaults.roles_held_by(company_id, target.pk),
+    }
 
 
 def _canonical(value):
@@ -170,6 +178,7 @@ def removal_version(target, held):
             ]
             for i in held["sent_invitations"]
         ),
+        "handoff_defaults": sorted(held["handoff_defaults"]),
     }
     return hashlib.sha256(_canonical(state).encode("ascii")).hexdigest()
 
@@ -209,6 +218,7 @@ class RemovalResult:
     teams_left: tuple = field(default_factory=tuple)
     invitations_revoked: tuple = field(default_factory=tuple)
     invitations_taken_over: tuple = field(default_factory=tuple)
+    handoff_defaults_cleared: tuple = field(default_factory=tuple)
 
 
 def _member_not_found():
@@ -247,7 +257,10 @@ def remove_member(actor, company_id, membership_id, *, expected_version, sent_in
       6. only now is the version compared (O1: an authorisation failure is reported before a
          stale plan): a difference is ``stale_removal_plan``, and the transaction rolls back,
          step 5 included;
-      7. every invitation in the snapshot of step 4 (pending and unexpired at that moment, and no
+      7. the hand-off defaults naming the target are cleared (H5; ``handoff_defaults.clear_member``,
+         this company's row only), as the snapshot of step 4 showed them: nothing else can change
+         them while the company row is held;
+      8. every invitation in the snapshot of step 4 (pending and unexpired at that moment, and no
          other) is handed over, as ``actor``. Invitations that expired earlier are left as they
          are (O6); none expired after step 4 is added:
            * ``revoke``: ``revoke_invitation``; both links die;
@@ -294,6 +307,8 @@ def remove_member(actor, company_id, membership_id, *, expected_version, sent_in
                 "What this member holds changed since the preview. Review it again.",
             )
 
+        cleared = handoff_defaults.clear_member(company_id, target.pk, held["handoff_defaults"])
+
         hand_over = revoke_invitation if sent_invitations == "revoke" else _take_over
         handed = []
         for invitation in held["sent_invitations"]:
@@ -305,4 +320,5 @@ def remove_member(actor, company_id, membership_id, *, expected_version, sent_in
         teams_left=tuple(team["id"] for team in held["teams"]),
         invitations_revoked=tuple(handed) if sent_invitations == "revoke" else (),
         invitations_taken_over=tuple(handed) if sent_invitations == "take_over" else (),
+        handoff_defaults_cleared=tuple(cleared),
     )

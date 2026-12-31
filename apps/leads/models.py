@@ -12,6 +12,7 @@ duplicate phone "offers to open the deal"). There is no separate Deal model.
   LeadProperty       a property on a lead; exactly one primary per lead
   LeadSeat           who holds each seat on the lead (constants.SEAT_ROLES), one person per seat
   LeadStageHistory   every stage the lead entered (append-only)
+  LeadGateRecord     what a gated move's form recorded, one per history row (append-only; D2.2c-2)
   LeadEvent          the lead's activity timeline / audit trail (append-only)
   LeadNote           team notes
   Tag, LeadTag       the company's lead tags
@@ -25,14 +26,15 @@ board and stage are covered together: ``(company_id, board_id, stage_id) -> stag
 board_id, id)``, so the stage is always on the lead's board.
 
 Deletion is soft (``deleted_at``): an implementation decision, not verified LEO behaviour.
-LeadStageHistory and LeadEvent are append-only (ORM guards here, a PostgreSQL trigger in the
-migration).
+LeadStageHistory, LeadEvent and LeadGateRecord are append-only (ORM guards here, a PostgreSQL
+trigger in the migrations).
 """
 
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models import Q
-from django.db.models.functions import Lower, Trim
+from django.db.models import F, Q
+from django.db.models.functions import Length, Lower, Trim
+from django.db.models.lookups import Exact
 
 from apps.access import actors
 from apps.access.models import AppendOnlyViolation
@@ -349,7 +351,11 @@ class LeadStageHistory(UUIDModel, _Identity):
     class Meta:
         verbose_name_plural = "lead stage history"
         ordering = ["created_at", "id"]
-        constraints = _Identity.identity_constraints("leads_history")
+        constraints = [
+            *_Identity.identity_constraints("leads_history"),
+            # D2.2c-2 Phase 2: the target of the gate record's (company, lead, history) foreign key.
+            models.UniqueConstraint(fields=["company", "lead", "id"], name="leads_history_company_lead_id_unique"),
+        ]
         indexes = [models.Index(fields=["lead", "created_at"], name="leads_history_lead_idx")]
 
     def save(self, *args, **kwargs):
@@ -394,12 +400,137 @@ class LeadNote(UUIDModel, TimeStampedModel):
 
     class Meta:
         ordering = ["-pinned", "-created_at"]
-        constraints = [models.CheckConstraint(condition=~Q(body=""), name="leads_note_body_not_empty")]
+        constraints = [
+            models.CheckConstraint(condition=~Q(body=""), name="leads_note_body_not_empty"),
+            # D2.2c-2 Phase 2: the target of the gate record's (company, lead, note) foreign key.
+            models.UniqueConstraint(fields=["company", "lead", "id"], name="leads_note_company_lead_id_unique"),
+        ]
         indexes = [models.Index(fields=["lead", "created_at"], name="leads_note_lead_idx")]
 
     def save(self, *args, **kwargs):
         check_same_company(self, "lead", "author")
         super().save(*args, **kwargs)
+
+
+class LeadGateRecord(UUIDModel, _Identity):
+    """
+    D2.2c-2 Phase 2: what the form of a gated move recorded (owner decision Q2). Append-only: one row
+    per gated ``LeadStageHistory`` row, written in the move's transaction and never changed or deleted.
+
+      gate                   cold | dead | cancelled | under_contract (hand-off: later; nothing writes it yet)
+      move_reason            the cold or dead reason (``move_reason_kind`` = the gate; the composite key
+                             (company, move_reason, kind) proves the reason is of that kind)
+      cancellation_category  cancelled: the category; ``cancellation_reason`` is null when the category had
+                             no enabled reason (Title Issues); the composite key (company, category, reason)
+                             proves the reason is in that category
+      option_key / _label    snapshot of the chosen reason as it was at the move ("" without a reason)
+      category_key / _label  snapshot of the chosen category (cancelled only)
+      note                   the move note: an ordinary ``LeadNote`` of the same lead (its id; never its text)
+      deal                   the deal this record opened (hand-off only; unique). Nothing sets it yet.
+      request_id             the client's idempotency id, unique per company when present
+      request_fingerprint    SHA-256 of the normalised submission (``move_gates.fingerprint``)
+
+    The snapshots keep history readable when options are later renamed or disabled; the foreign keys
+    (PROTECT; options are never deleted) keep reporting on stable rows.
+    """
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="+", db_index=False)
+    lead = models.ForeignKey(Lead, on_delete=models.PROTECT, related_name="gate_records", db_index=False)
+    history = models.OneToOneField(LeadStageHistory, on_delete=models.PROTECT, related_name="gate_record")
+    gate = models.CharField(max_length=20, choices=c.RECORD_GATES)
+    move_reason = models.ForeignKey(
+        "deal_settings.MoveReason", on_delete=models.PROTECT, related_name="+", null=True, blank=True, db_index=False,
+    )
+    move_reason_kind = models.CharField(max_length=10, null=True, blank=True)
+    cancellation_category = models.ForeignKey(
+        "deal_settings.CancellationCategory", on_delete=models.PROTECT, related_name="+", null=True, blank=True,
+        db_index=False,
+    )
+    cancellation_reason = models.ForeignKey(
+        "deal_settings.CancellationReason", on_delete=models.PROTECT, related_name="+", null=True, blank=True,
+        db_index=False,
+    )
+    option_key = models.CharField(max_length=64, blank=True, default="")
+    option_label = models.CharField(max_length=100, blank=True, default="")
+    category_key = models.CharField(max_length=64, blank=True, default="")
+    category_label = models.CharField(max_length=100, blank=True, default="")
+    note = models.ForeignKey(LeadNote, on_delete=models.PROTECT, related_name="+", null=True, blank=True, db_index=False)
+    deal = models.OneToOneField(
+        "deals.Deal", on_delete=models.PROTECT, related_name="origin_record", null=True, blank=True,
+    )
+    request_id = models.UUIDField(null=True, blank=True)
+    request_fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = _AppendOnlyQuerySet.as_manager()
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            *_Identity.identity_constraints("leads_gaterecord"),
+            models.CheckConstraint(condition=Q(gate__in=c.RECORD_GATE_VALUES), name="leads_gaterecord_gate_valid"),
+            # What each gate records, and nothing else.
+            models.CheckConstraint(
+                condition=(
+                    Q(gate__in=[c.GATE_COLD, c.GATE_DEAD], move_reason__isnull=False, move_reason_kind=F("gate"),
+                      cancellation_category__isnull=True, cancellation_reason__isnull=True, deal__isnull=True)
+                    | Q(gate=c.GATE_CANCELLED, cancellation_category__isnull=False, move_reason__isnull=True,
+                        move_reason_kind__isnull=True, deal__isnull=True)
+                    | Q(gate=c.GATE_UNDER_CONTRACT, deal__isnull=False, move_reason__isnull=True,
+                        move_reason_kind__isnull=True, cancellation_category__isnull=True,
+                        cancellation_reason__isnull=True)
+                ),
+                name="leads_gaterecord_fields_by_gate",
+            ),
+            # A reason snapshot exactly when a reason is recorded; a category snapshot exactly with a category.
+            models.CheckConstraint(
+                condition=(
+                    Q(move_reason__isnull=True, cancellation_reason__isnull=True, option_key="", option_label="")
+                    | (
+                        (Q(move_reason__isnull=False) | Q(cancellation_reason__isnull=False))
+                        & Q(option_key__gt="", option_label__gt="")
+                    )
+                ),
+                name="leads_gaterecord_option_snapshot",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(cancellation_category__isnull=True, category_key="", category_label="")
+                    | Q(cancellation_category__isnull=False, category_key__gt="", category_label__gt="")
+                ),
+                name="leads_gaterecord_category_snapshot",
+            ),
+            models.CheckConstraint(
+                condition=Exact(Length("request_fingerprint"), 64), name="leads_gaterecord_fingerprint_length",
+            ),
+            # Idempotency: one record per (company, request id); the lookup is never scoped to the lead.
+            models.UniqueConstraint(
+                fields=["company", "request_id"], condition=Q(request_id__isnull=False),
+                name="leads_gaterecord_company_request_unique",
+            ),
+        ]
+        indexes = [models.Index(fields=["lead", "created_at"], name="leads_gaterecord_lead_idx")]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise AppendOnlyViolation("LeadGateRecord is append-only.")
+        check_same_company(
+            self, "lead", "history", "move_reason", "cancellation_category", "cancellation_reason", "note", "deal", "actor",
+        )
+        same_lead = [
+            name for name in ("history", "note", "deal")
+            if getattr(self, f"{name}_id") is not None and str(getattr(self, name).lead_id) != str(self.lead_id)
+        ]
+        if same_lead:
+            raise ValidationError(f"Not on the record's lead: {', '.join(same_lead)}.", code="cross_lead")
+        if self.move_reason_id is not None and self.move_reason.kind != self.move_reason_kind:
+            raise ValidationError("The reason is not of the recorded kind.", code="reason_kind_mismatch")
+        if self.cancellation_reason_id is not None and self.cancellation_reason.category_id != self.cancellation_category_id:
+            raise ValidationError("The reason is not in the recorded category.", code="option_wrong_category")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise AppendOnlyViolation("LeadGateRecord is append-only.")
 
 
 class Tag(UUIDModel, TimeStampedModel):

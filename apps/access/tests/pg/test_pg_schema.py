@@ -44,6 +44,17 @@ RAW_FOREIGN_KEYS = {
     "leads_leadtag_company_tag_fk", "leads_attribution_company_lead_fk",
     "leads_lead_company_board_stage_fk", "leads_history_company_board_to_stage_fk",
     "leads_lead_company_created_by_fk",  # leads.0002
+    # D2.2c-1: a cancellation reason's category is in its company
+    "deal_settings_creason_company_category_fk",
+    # D2.2c-2 Phase 1: a deal's lead, type (with its key) and opener are in the deal's company
+    "deals_deal_company_lead_fk", "deals_deal_company_type_key_fk", "deals_deal_company_opened_by_fk",
+    # D2.2c-2 Phase 2: a gate record's lead, history and note (with their lead), option (with its kind or
+    # category), deal and actor are in the record's company
+    "leads_gaterecord_company_lead_fk", "leads_gaterecord_company_history_fk", "leads_gaterecord_company_note_fk",
+    "leads_gaterecord_company_reason_kind_fk", "leads_gaterecord_company_category_fk",
+    "leads_gaterecord_company_creason_fk", "leads_gaterecord_company_deal_fk", "leads_gaterecord_company_actor_fk",
+    # D2.2c-3 H5: a company's default Dispo and TC are members of that company
+    "deal_settings_handoffdefaults_company_dispo_fk", "deal_settings_handoffdefaults_company_tc_fk",
 }
 EXPECTED_CHECKS = {
     "accounts_membership_access_level_valid", "accounts_jobrole_slug_lowercase",
@@ -59,16 +70,28 @@ EXPECTED_CHECKS = {
     "availability_to_cancelled_after_created", "availability_log_kind_valid",
     "availability_log_source_valid", "availability_log_identity_valid",
     "availability_log_time_off_matches_kind",
+    # D2.2c-2 Phase 1: deal types and deals
+    "deal_settings_dealtype_builtin_not_removed", "deals_deal_status_timestamps",
+    "deals_deal_cancelled_after_opened", "deals_deal_closed_after_opened", "deals_deal_fields_by_type",
+    # D2.2c-2 Phase 2: gate records
+    "leads_gaterecord_gate_valid", "leads_gaterecord_fields_by_gate", "leads_gaterecord_option_snapshot",
+    "leads_gaterecord_category_snapshot", "leads_gaterecord_fingerprint_length",
 }
 EXPECTED_UNIQUE = {
     "accounts_membership_company_id_unique", "accounts_jobrole_company_id_unique",
     "access_membershippermission_unique",
     "availability_wh_membership_weekday_unique", "availability_to_company_id_unique",  # Stage 11.4
+    "deal_settings_dealtype_id_key_unique", "deals_deal_company_id_unique",  # D2.2c-2 Phase 1
+    # D2.2c-2 Phase 2: the targets of the gate record's composite keys
+    "deal_settings_reason_id_kind_unique", "deal_settings_creason_category_id_unique",
+    "leads_note_company_lead_id_unique", "leads_history_company_lead_id_unique",
 }
 EXPECTED_INDEXES = {
     "access_mp_company_perm_idx", "access_log_company_time_idx", "access_log_target_time_idx",
     # Stage 11.4: availability
     "avail_to_member_start_idx", "avail_to_active_idx", "avail_log_company_idx", "avail_log_target_idx",
+    # D2.2c-2 Phase 2: gate records (the request key is a partial unique index)
+    "leads_gaterecord_lead_idx", "leads_gaterecord_company_request_unique",
 }
 
 
@@ -240,12 +263,17 @@ def test_only_the_expected_trigger_and_function_exist():
         ("access_accesschangelog", "access_accesschangelog_append_only_trg"),
         ("accounts_membershipjobrolechangelog", "accounts_membershipjobrolechangelog_append_only_trg"),
         ("availability_availabilitychangelog", "availability_availabilitychangelog_append_only_trg"),
+        ("deal_settings_dealtype", "deal_settings_dealtype_guard_trg"),  # D2.2c-2 Phase 1
+        ("deals_deal", "deals_deal_guard_trg"),  # D2.2c-2 Phase 1
         ("leads_leadevent", "leads_leadevent_append_only_trg"),  # Stage L1a
+        ("leads_leadgaterecord", "leads_leadgaterecord_append_only_trg"),  # D2.2c-2 Phase 2
         ("leads_leadstagehistory", "leads_leadstagehistory_append_only_trg"),  # Stage L1a
         ("teams_teamchangelog", "teams_teamchangelog_append_only_trg"),
     ]
     assert sorted(functions) == [
         ("access_accesschangelog_append_only",), ("accounts_membershipjobrolechangelog_append_only",),
-        ("availability_availabilitychangelog_append_only",), ("leads_append_only",),  # Stage L1a: one for both tables
+        ("availability_availabilitychangelog_append_only",),
+        ("deal_settings_dealtype_guard",), ("deals_deal_guard",),  # D2.2c-2 Phase 1
+        ("leads_append_only",),  # Stage L1a: one for both tables (+ gate records, D2.2c-2 Phase 2)
         ("teams_teamchangelog_append_only",),
     ]

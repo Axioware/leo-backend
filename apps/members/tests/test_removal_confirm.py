@@ -97,7 +97,7 @@ def test_an_admin_removes_a_member(svc):
     r = confirm(svc, "user")
     assert r.status_code == 200 and r["Cache-Control"] == "no-store"
     assert r.json() == {"id": str(svc["user"].pk), "status": "removed", "teams_left": [], "invitations_revoked": [],
-                        "invitations_taken_over": []}
+                        "invitations_taken_over": [], "handoff_defaults_cleared": []}
     assert status_of(svc["user"]) == "removed"
 
 
@@ -640,9 +640,11 @@ def test_the_query_count_is_fixed_plus_a_constant_per_invitation(svc):
     per_invitation = (counts[4] - counts[2]) // 2
     assert counts[4] - counts[2] == 2 * per_invitation  # linear in the number of invitations
     assert counts[2] - counts[0] == 2 * per_invitation + 1  # plus the invitations' job roles, read once
-    # Measured on SQLite: 21 with no invitations (20 for a non-Admin target), 8 per invitation.
-    assert counts[0] <= 21 and per_invitation <= 8
-    assert _measure_post(svc, "user") <= 20
+    # Measured on SQLite: 22 with no invitations (21 for a non-Admin target), 8 per invitation.
+    # (D2.2c-3 H5: +1, the hand-off defaults read with the holdings; nothing is written when the
+    # member is nobody's default.)
+    assert counts[0] <= 22 and per_invitation <= 8
+    assert _measure_post(svc, "user") <= 21
 
 
 # --- OpenAPI -------------------------------------------------------------------------------------

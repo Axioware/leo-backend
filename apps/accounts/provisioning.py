@@ -10,7 +10,11 @@ membership is: created pending with the defaults, its starting level recorded wi
 The company also starts with ``JobRole.DEFAULT_ROLES`` (Stage 11.0, through
 ``apps.accounts.services.ensure_default_job_roles``), assigned to nobody, the owner included.
 From Stage L1a it also starts with the default boards and stages
-(``apps.pipelines.defaults.seed_new_company_boards``: the company is new, so no lock or read).
+(``apps.pipelines.defaults.seed_new_company_boards``: the company is new, so no lock or read),
+and from D2.2c-1 with the default move-form options
+(``apps.deal_settings.defaults.seed_new_company_move_options``, likewise),
+and from D2.2c-2 with the default deal types
+(``apps.deal_settings.defaults.seed_new_company_deal_types``, likewise).
 Nothing here writes ``status`` or ``access_level`` itself, so the audit log shows the
 usual ``created``, ``access_level`` and ``status`` entries.
 
@@ -51,6 +55,7 @@ from apps.access.services import (
     set_membership_status,
 )
 from apps.common.retry import retry_on_deadlock
+from apps.deal_settings.defaults import seed_new_company_deal_types, seed_new_company_move_options
 from apps.pipelines.defaults import seed_new_company_boards
 
 from .models import Company, CompanyMembership, User
@@ -136,6 +141,8 @@ def provision_workspace(owner, name, timezone="UTC", *, created_by=None):
         company = _create_company(name, timezone, created_by)
         ensure_default_job_roles(company)  # the seven defaults; assigned to nobody
         seed_new_company_boards(company)  # Stage L1a: the default boards and stages (new company: no lock or read)
+        seed_new_company_move_options(company)  # D2.2c-1: the default move-form options (likewise)
+        seed_new_company_deal_types(company)  # D2.2c-2: the default deal types (likewise)
         membership = CompanyMembership(company=company, user=owner)  # pending, User (defaults)
         membership.save()
         record_membership_created(SYSTEM, membership)

@@ -1,9 +1,11 @@
 """Stage L1a: request and response shapes of the lead endpoints."""
 
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.common.drf import CompanyScopedRelatedField, CompanyScopedSerializerMixin
 from apps.contacts.models import Contact, ContactPoint
+from apps.deals.models import Deal
 from apps.sources.models import Source, Vendor
 
 from . import constants as c
@@ -149,18 +151,65 @@ class LeadCardSerializer(_LeadBase):
         return links[0].property.one_line_address if links else ""
 
 
+class CurrentDealTypeSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    key = serializers.CharField(help_text="Stable machine key; never changes when the label is renamed.")
+    label = serializers.CharField()
+
+
+class CurrentDealSerializer(serializers.Serializer):
+    """D2.2c-3 H1: the lead's open Deal (design §4, §6.2). Read only."""
+
+    id = serializers.UUIDField()
+    deal_type = serializers.SerializerMethodField()
+    status = serializers.ChoiceField(choices=Deal.Status.values)
+    contract_price = serializers.DecimalField(max_digits=14, decimal_places=2, allow_null=True)
+    listed_at = serializers.DecimalField(max_digits=14, decimal_places=2, allow_null=True)
+    projected_fee = serializers.DecimalField(max_digits=14, decimal_places=2, allow_null=True)
+    scheduled_closing_date = serializers.DateField(allow_null=True)
+    contract_sent_on = serializers.DateField(allow_null=True)
+    listing_agreement_sent_on = serializers.DateField(allow_null=True)
+    opened_at = serializers.DateTimeField()
+
+    @extend_schema_field(CurrentDealTypeSerializer)
+    def get_deal_type(self, deal):
+        t = deal.deal_type
+        return {"id": t.pk, "key": t.key, "label": t.label}
+
+
+def current_deal_of(lead):
+    """
+    The lead's current Deal: its open one (at most one, ``deals_deal_one_open_per_lead``), or None.
+    Cancelled and closed Deals are history, never current. Uses the ``open_deals`` prefetch of the
+    lead detail read path when present (no extra query per lead); otherwise one query. Only a
+    Deal of the lead's own company is returned.
+    """
+    if hasattr(lead, "open_deals"):
+        deals = lead.open_deals
+    else:
+        deals = list(Deal.objects.filter(lead=lead, status=Deal.Status.OPEN).select_related("deal_type"))
+    return next((d for d in deals if d.status == "open" and d.company_id == lead.company_id), None)
+
+
 class LeadDetailSerializer(_LeadBase):
     created_by_id = serializers.UUIDField(read_only=True, allow_null=True)
     contacts = LeadContactSerializer(source="contact_links", many=True, read_only=True)
     properties = LeadPropertySerializer(source="property_links", many=True, read_only=True)
+    current_deal = serializers.SerializerMethodField()
 
     class Meta:
         model = Lead
         fields = [
             "id", "number", "board", "stage", "stage_entered_at", "temperature", "channel", "vendor", "source",
-            *c.MONEY_FIELDS, "contacts", "properties", "seats", "tags", "created_by_id", "version", "archived_at",
-            "created_at", "updated_at",
+            *c.MONEY_FIELDS, "contacts", "properties", "seats", "tags", "current_deal", "created_by_id", "version",
+            "archived_at", "created_at", "updated_at",
         ]
+
+    @extend_schema_field(CurrentDealSerializer(allow_null=True))
+    def get_current_deal(self, lead):
+        """The open Deal, or null when the lead has none (D2.2c-3 H1)."""
+        deal = current_deal_of(lead)
+        return None if deal is None else CurrentDealSerializer(deal).data
 
 
 class DuplicatePhoneSerializer(serializers.Serializer):
@@ -188,11 +237,85 @@ class LeadUpdateSerializer(CompanyScopedSerializerMixin, serializers.Serializer)
     source = CompanyScopedRelatedField(queryset=Source.objects.all(), required=False, allow_null=True)
 
 
+class MoveFormSubmissionSerializer(serializers.Serializer):
+    """Documentation of ``form`` (D2.2c-2). The move service validates it against the destination's gate."""
+
+    gate = serializers.ChoiceField(
+        choices=["cold", "dead", "cancelled", "under_contract"],
+        help_text="The gate the form is for. The server computes the gate from the destination; a different one is "
+        "409 gate_mismatch.",
+    )
+    reason = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text="cold / dead: the MoveReason id (required). cancelled: the CancellationReason id, required when the "
+        "category has enabled reasons and refused when it has none.",
+    )
+    category = serializers.UUIDField(required=False, help_text="cancelled only: the CancellationCategory id (required).")
+    note = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=10_000,
+        help_text="dead, under_contract: optional. cancelled: required when the reason requires a note (Other). cold: not "
+        "accepted. Trimmed; empty means none. Stored as a lead note.",
+    )
+    # D2.2c-3 H3: the Under Contract hand-off (a Sales board into the Under Contract board).
+    deal_type = serializers.UUIDField(
+        required=False, help_text="under_contract: the DealType id (required; enabled and not removed). Its key picks "
+        "the variant: Retail Listing uses listed_at / listing_agreement_sent_on, every other type contract_price / "
+        "contract_sent_on; the other variant's fields are refused (not_allowed).",
+    )
+    contract_price = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True,
+        help_text="under_contract, contract types: required.",
+    )
+    listed_at = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=0, required=False, allow_null=True,
+        help_text="under_contract, Retail Listing: required.",
+    )
+    projected_fee = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=0, required=False, help_text="under_contract: required.",
+    )
+    scheduled_closing_date = serializers.DateField(required=False, allow_null=True, help_text="under_contract: optional.")
+    contract_sent_on = serializers.DateField(
+        required=False, allow_null=True, help_text="under_contract, contract types: optional.",
+    )
+    listing_agreement_sent_on = serializers.DateField(
+        required=False, allow_null=True, help_text="under_contract, Retail Listing: optional.",
+    )
+    dispo = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text="under_contract: the Dispo (operations seat) member: an active member with the Operations job role, "
+        "not Read Only. Required except for Retail Listing.",
+    )
+    tc = serializers.UUIDField(
+        required=False, help_text="under_contract: the TC seat member: an active member with the TC job role, not Read "
+        "Only. Required.",
+    )
+
+
+@extend_schema_field(MoveFormSubmissionSerializer)
+class _MoveFormField(serializers.DictField):
+    """The raw form object: validated by the move service, never here (unknown keys must be refused, not dropped)."""
+
+
 class LeadMoveSerializer(serializers.Serializer):
     expected_version = serializers.IntegerField(min_value=1)
     board = serializers.UUIDField()
     stage = serializers.UUIDField()
     reason = serializers.CharField(max_length=200, required=False, allow_blank=True, trim_whitespace=True, default="")
+    # D2.2c-2 Phase 2: gated submissions.
+    form = _MoveFormField(
+        required=False, allow_null=True,
+        help_text="The destination's move form (Cold, Dead, Cancelled, Under Contract from a Sales board). Without it a gated move is 409 move_form_required. "
+        "With it, reason must be empty.",
+    )
+    request_id = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text="Optional idempotency id of this submission, reused on automatic retries. Only with a form.",
+    )
+
+    def validate(self, attrs):
+        if attrs.get("request_id") is not None and attrs.get("form") is None:
+            raise serializers.ValidationError({"request_id": ["Send request_id only with a form."]})
+        return attrs
 
 
 class ExpectedVersionSerializer(serializers.Serializer):
@@ -207,13 +330,44 @@ class VersionConflictSerializer(serializers.Serializer):
 
 class _GateSerializer(serializers.Serializer):
     key = serializers.CharField()
+    supported = serializers.BooleanField(
+        required=False, help_text="Present with move_form_required and gate_mismatch (D2.2c-2).",
+    )
     requires = serializers.ListField(child=serializers.CharField())
+
+
+class _BlockedStageSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    board = serializers.UUIDField()
+    key = serializers.CharField()
+    name = serializers.CharField()
+    manual_move = serializers.BooleanField()
 
 
 class MoveBlockedSerializer(serializers.Serializer):
     detail = serializers.CharField()
     code = serializers.CharField()
-    gate = _GateSerializer()
+    gate = _GateSerializer(
+        allow_null=True,
+        help_text="The server's gate; null with gate_mismatch for a move without one, and with stage_automation_only.",
+    )
+    stage = _BlockedStageSerializer(
+        required=False, help_text="Present with stage_automation_only only: the refused destination (manual_move false).",
+    )
+    fields = serializers.DictField(
+        child=serializers.ListField(child=serializers.DictField(child=serializers.CharField())), required=False,
+        help_text='Present with seat_already_held only (D2.2c-3 hand-off): {"dispo" | "tc": [{"code": '
+        '"seat_already_held"}]}. deal_already_open and recontract_not_supported carry no gate.',
+    )
+
+
+class MoveFormInvalidSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+    code = serializers.CharField()
+    fields = serializers.DictField(
+        child=serializers.ListField(child=serializers.DictField(child=serializers.CharField())),
+        help_text='move_form_invalid: {"<field>": [{"code": "<code>"}]}.',
+    )
 
 
 class _ActorSerializer(serializers.Serializer):

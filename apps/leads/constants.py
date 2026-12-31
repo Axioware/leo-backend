@@ -77,4 +77,12 @@ CONTACT_REMOVED = "contact_removed"
 CONTACT_UPDATED = "contact_updated"
 CONTACT_ROLE_MIGRATED = "contact_role_migrated"  # written by leads.0003 for each converted legacy role
 
+# LeadGateRecord.gate (D2.2c-2 Phase 2): the gates a submitted move form can record. The values equal
+# ``gates.<GATE>.key``. under_contract is reserved for the hand-off milestone (nothing writes it yet).
+GATE_COLD, GATE_DEAD, GATE_CANCELLED, GATE_UNDER_CONTRACT = "cold", "dead", "cancelled", "under_contract"
+RECORD_GATES = (
+    (GATE_COLD, "Cold"), (GATE_DEAD, "Dead"), (GATE_CANCELLED, "Cancelled"), (GATE_UNDER_CONTRACT, "Under Contract"),
+)
+RECORD_GATE_VALUES = tuple(value for value, _ in RECORD_GATES)
+
 MONEY_FIELDS = ("asking_price", "last_offer", "arv", "cash_mao", "rehab_estimate", "novation_mao", "list_price")

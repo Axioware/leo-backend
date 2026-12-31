@@ -122,13 +122,14 @@ def test_overview_shape(crm):
     keys = list(Stage.objects.filter(board=board_of(s, "active_leads")).order_by("position").values_list("key", flat=True))
     assert [c["key"] for c in body["columns"]] == keys
     col = column(body, "new_leads")
-    assert set(col) == {"id", "key", "name", "color", "position", "count", "cards", "next_cursor"}
+    assert set(col) == {"id", "key", "name", "color", "position", "count", "cards", "next_cursor", "move_gate", "entry_gate"}
     assert set(body["board"]) == {"id", "key", "name", "kind", "position"}  # no inactive state is exposed (LEO has none)
     assert all(set(t) == {"id", "key", "name", "kind", "position", "count"} for t in body["tabs"])
     assert set(body["handoff"]["source_board"]) == {"id", "key", "name", "kind", "position"}
     card = col["cards"][0]
     assert card["version"] == 1 and {"id", "number", "board", "stage", "seats", "tags"} <= set(card)
     assert body["handoff"]["id"] == "handoff" and body["handoff"]["source_board"]["key"] == "under_contract"
+    assert set(body["handoff"]) == {"id", "name", "source_board", "count", "cards", "next_cursor", "entry_gate"}
 
 
 def test_financials_are_reported_unsupported_never_zero(crm):

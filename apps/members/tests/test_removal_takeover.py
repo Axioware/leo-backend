@@ -121,7 +121,7 @@ def test_the_admin_takes_over_every_invitation_with_new_links_and_a_new_expiry(t
     ids = [s["sent"][n].invitation.pk for n in ("plain", "rich", "admin")]
     assert r.json() == {
         "id": str(s["admin2"].pk), "status": "removed", "teams_left": [],
-        "invitations_revoked": [], "invitations_taken_over": [str(i) for i in ids],
+        "invitations_revoked": [], "invitations_taken_over": [str(i) for i in ids], "handoff_defaults_cleared": [],
     }
     assert status_of(s["admin2"]) == "removed"
     after = rows()
@@ -496,9 +496,10 @@ def test_the_query_count_is_fixed_plus_a_constant_per_invitation_of_each_kind(sv
         per[kind] = (counts[kind, 4] - counts[kind, 2]) // 2
         assert counts[kind, 4] - counts[kind, 2] == 2 * per[kind]  # linear
         assert counts[kind, 2] - counts[kind, 0] == 2 * per[kind] + 1  # plus the invitations' roles, read once
-    # Measured on SQLite: 21 with no invitation, +7 per plain one, +40 per rehearsed one (the
-    # rehearsal creates and rolls back a throwaway account, membership and access changes).
-    assert counts["plain", 0] <= 21
+    # Measured on SQLite: 22 with no invitation (D2.2c-3 H5: +1, the hand-off defaults read), +7 per
+    # plain one, +40 per rehearsed one (the rehearsal creates and rolls back a throwaway account,
+    # membership and access changes).
+    assert counts["plain", 0] <= 22
     assert per["plain"] <= PLAIN and per["rehearsed"] <= REHEARSED
 
 
