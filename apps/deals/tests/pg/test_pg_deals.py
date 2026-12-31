@@ -433,21 +433,21 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
     baseline = fingerprint()
     # D2.2c-2 Phase 2: leads.0005 (gate records) depends on deals.0001, so it reverses first.
     # D2.3b-1: leads.0006 (Offer %) follows leads.0005 and deals.0002 (deal editing) follows deals.0001.
-    dropped_tables = {"deals_deal", "leads_leadgaterecord"}
+    dropped_tables = {"deals_deal", "leads_leadgaterecord", "deals_expense"}  # + D2.3b-2
     dropped_keys = {"leads_note_company_lead_id_unique", "leads_history_company_lead_id_unique"}
     dropped_columns = {("leads_lead", "offer_pct")}
     others = [t for t in table_names() if t not in dropped_tables]
     assert planned(("deals", None)) == [
         ("leads.0006_lead_offer_pct", True), ("leads.0005_leadgaterecord", True),
-        ("deals.0002_deal_editing", True), ("deals.0001_initial", True),
+        ("deals.0003_expense", True), ("deals.0002_deal_editing", True), ("deals.0001_initial", True),
     ]
     try:
         output = guarded_migrate("deals", "zero")
-        for name in ("leads.0006_lead_offer_pct", "leads.0005_leadgaterecord", "deals.0002_deal_editing",
-                     "deals.0001_initial"):
+        for name in ("leads.0006_lead_offer_pct", "leads.0005_leadgaterecord", "deals.0003_expense",
+                     "deals.0002_deal_editing", "deals.0001_initial"):
             assert f"Unapplying {name}" in output
         assert table_names() == others
-        assert rows("SELECT count(*) FROM pg_proc WHERE proname = 'deals_deal_guard'") == [(0,)]
+        assert rows("SELECT count(*) FROM pg_proc WHERE proname IN ('deals_deal_guard', 'deals_expense_guard')") == [(0,)]
         assert shape(fingerprint()) == {
             k: [i for i in v if i[0] not in dropped_tables and i[1] not in dropped_keys
                 and tuple(i[:2]) not in dropped_columns]
@@ -461,7 +461,7 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
         assert "0006_lead_offer_pct" not in applied("leads")
     finally:
         output = guarded_migrate()
-    for name in ("deals.0001_initial", "deals.0002_deal_editing", "leads.0005_leadgaterecord",
+    for name in ("deals.0001_initial", "deals.0002_deal_editing", "deals.0003_expense", "leads.0005_leadgaterecord",
                  "leads.0006_lead_offer_pct"):
         assert f"Applying {name}" in output
     assert fingerprint() == baseline and pending_forward() == []
@@ -471,7 +471,8 @@ def test_deals_0001_reverses_and_reapplies_while_empty():
 @pytest.mark.django_db(transaction=True)
 def test_deals_0001_reverse_is_refused_while_a_deal_exists():
     a = make_company("alpha")
-    # No D2.3b-1 values, so deals.0002 (and leads.0006) reverse first and deals.0001 refuses.
+    # No expense and no D2.3b-1 values, so deals.0003, deals.0002 (and leads.0006) reverse first and deals.0001
+    # refuses.
     deal = Deal.objects.create(lead=make_lead(a), deal_type=dtype(a, "cash"))
     before = fingerprint()
     try:
@@ -491,7 +492,8 @@ def test_deals_0002_reverse_is_refused_while_a_deal_holds_its_values():
     a = make_company("alpha")
     deal = Deal.objects.create(lead=make_lead(a), deal_type=dtype(a, "cash"), revenue=Decimal("1"))
     before = fingerprint()
-    assert planned(("deals", "0001_initial")) == [("deals.0002_deal_editing", True)]
+    # D2.3b-2: deals.0003 (no expense) reverses first, then deals.0002 refuses.
+    assert planned(("deals", "0001_initial")) == [("deals.0003_expense", True), ("deals.0002_deal_editing", True)]
     try:
         with pytest.raises(IrreversibleError) as refusal:
             guarded_migrate("deals", "0001")

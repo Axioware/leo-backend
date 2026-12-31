@@ -720,7 +720,8 @@ def test_cold_and_dead_moves_leave_the_deal_and_seats_alone(h):
 # PostgreSQL issues three queries SQLite does not: the request-id advisory transaction lock
 # (SELECT pg_advisory_xact_lock), and a FOR SHARE lock on each chosen holder's membership row
 # (the Dispo holder and the TC holder).
-HANDOFF_CAP = {"sqlite": 48, "postgresql": 51}
+# D2.3b-2: +1 on both, the lead detail response's prefetch of the Deal's expenses (SQLite measured 49).
+HANDOFF_CAP = {"sqlite": 49, "postgresql": 52}
 
 
 def test_handoff_query_count(h, django_assert_max_num_queries):

@@ -33,6 +33,9 @@ D2.3b-1 adds three independently stored fields [LEO]:
 
 Under MAO is calculated on read (``apps.leads.serializers``), never stored.
 
+D2.3b-2 adds ``Expense`` rows (the Dispositions section's expense list) and the calculated
+Profit; see ``Expense`` below.
+
 Not implemented in Phase 1 [OWNER]: any API, the hand-off service that opens a deal, and any
 re-contracting transition. The schema allows a new open deal after a cancelled one; no service
 creates one until LEO's behaviour is confirmed.
@@ -176,3 +179,67 @@ class Deal(UUIDModel, TimeStampedModel):
 
     def delete(self, *args, **kwargs):
         raise DealDeletionRefused("Deals are never deleted; cancel or close them instead.")
+
+
+# --- D2.3b-2: deal expenses -------------------------------------------------------------------
+
+# [LEO] the ten observed categories, in the Add form's order; the form defaults to Rehab.
+EXPENSE_CATEGORIES = [
+    ("rehab", "Rehab"),
+    ("holding", "Holding"),
+    ("acquisition", "Acquisition"),
+    ("marketing", "Marketing"),
+    ("dispo", "Dispo"),
+    ("closing_costs", "Closing costs"),
+    ("commission", "Commission"),
+    ("buyer_credit", "Buyer credit"),
+    ("seller_credit", "Seller credit"),
+    ("other", "Other"),
+]
+EXPENSE_CATEGORY_KEYS = [key for key, _ in EXPENSE_CATEGORIES]
+DEFAULT_EXPENSE_CATEGORY = "rehab"
+EXPENSE_NOTE_MAX = 2000  # [PROP] LEO's limit is not observed
+
+
+class Expense(UUIDModel, TimeStampedModel):
+    """
+    Stage D2.3b-2: one expense of a Deal [LEO: Category, Amount, optional Note; Edit and Delete per row;
+    editable on open, cancelled and closed Deals]. No date, payee, paid status or attachment [LEO: none
+    observed].
+
+    * ``company`` always equals the Deal's company: ``check_same_company`` here and, on PostgreSQL, the
+      composite foreign key ``(company_id, deal_id) -> deals_deal(company_id, id)`` (migration 0003);
+    * an expense never moves to another Deal or company (trigger ``deals_expense_guard``);
+    * expenses can be deleted [LEO: Delete]; a Deal never can, so ``PROTECT`` keeps its rows;
+    * ``amount`` is stored as entered: the Closing costs and Commission percentage helpers are a
+      client-side calculation; no percentage is stored [LEO: not observed as persisted];
+    * ``version`` is the expense's optimistic-concurrency counter (edit / delete) [PROP].
+
+    Profit is calculated on read, never stored (``apps.leads.serializers.deal_profit``).
+    """
+
+    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="+", db_index=False)
+    deal = models.ForeignKey(Deal, on_delete=models.PROTECT, related_name="expenses", db_index=False)
+    category = models.CharField(max_length=20, choices=EXPENSE_CATEGORIES, default=DEFAULT_EXPENSE_CATEGORY)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    note = models.TextField(blank=True, default="")
+    version = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(category__in=EXPENSE_CATEGORY_KEYS), name="deals_expense_category_valid",
+            ),
+            # [PROP] like every other deal figure; LEO's own rule for negative amounts is not observed.
+            models.CheckConstraint(condition=Q(amount__gte=0), name="deals_expense_amount_non_negative"),
+            models.CheckConstraint(condition=Q(version__gte=1), name="deals_expense_version_positive"),
+        ]
+        indexes = [models.Index(fields=["deal", "created_at"], name="deals_expense_deal_idx")]
+
+    def __str__(self):
+        return f"{self.category} {self.amount}"
+
+    def save(self, *args, **kwargs):
+        check_same_company(self, "deal")
+        super().save(*args, **kwargs)

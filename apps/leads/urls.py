@@ -1,4 +1,4 @@
-"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1, D2.0, D2.2c-1, D2.3b-1)."""
+"""Company routes of the leads app, under /api/v1/companies/{company_id}/ (Stages L1a to L1b-4a.1, D2.0, D2.2c-1, D2.3b-1, D2.3b-2)."""
 
 from django.urls import path
 
@@ -10,6 +10,8 @@ from .views import (
     LeadContactDetailView,
     LeadContactListView,
     LeadContactPersonView,
+    LeadDealExpenseView,
+    LeadDealExpensesView,
     LeadDealView,
     LeadDetailView,
     LeadListView,
@@ -33,6 +35,12 @@ urlpatterns = [
     # D2.3b-1: deal editing
     path("leads/<uuid:lead_id>/acquisitions/", LeadAcquisitionsView.as_view(), name="lead-acquisitions"),
     path("leads/<uuid:lead_id>/deals/<uuid:deal_id>/", LeadDealView.as_view(), name="lead-deal"),
+    # D2.3b-2: deal expenses
+    path("leads/<uuid:lead_id>/deals/<uuid:deal_id>/expenses/", LeadDealExpensesView.as_view(), name="lead-deal-expenses"),
+    path(
+        "leads/<uuid:lead_id>/deals/<uuid:deal_id>/expenses/<uuid:expense_id>/",
+        LeadDealExpenseView.as_view(), name="lead-deal-expense",
+    ),
     path("leads/<uuid:lead_id>/seats/<str:role>/", LeadSeatView.as_view(), name="lead-seat"),
     path("leads/<uuid:lead_id>/contacts/", LeadContactListView.as_view(), name="lead-contacts"),
     path("leads/<uuid:lead_id>/contacts/<uuid:link_id>/", LeadContactDetailView.as_view(), name="lead-contact"),

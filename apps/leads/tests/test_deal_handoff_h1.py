@@ -22,7 +22,7 @@ from drf_spectacular.generators import SchemaGenerator
 from apps.deal_settings import deal_types as dt
 from apps.deal_settings.defaults import DEAL_TYPES, ensure_default_deal_types, ensure_default_move_options
 from apps.deal_settings.models import DealType
-from apps.deals.models import Deal
+from apps.deals.models import Deal, Expense
 from apps.leads import gates
 from apps.leads.models import Lead
 from apps.leads.serializers import LeadDetailSerializer, current_deal_of
@@ -37,6 +37,8 @@ CURRENT_DEAL_FIELDS = {
     "contract_sent_on", "listing_agreement_sent_on", "opened_at",
     # D2.3b-1
     "buyer_price", "revenue", "under_contract_on", "cancelled_at", "closed_at", "version", "under_mao",
+    # D2.3b-2
+    "expenses", "expenses_total", "profit",
 }
 
 
@@ -318,14 +320,22 @@ def test_detail_query_count_has_one_query_for_current_deal_and_is_flat(h1, djang
         detail(s, lead)
     old = open_deal(lead, dt.CASH)
     Deal.objects.filter(pk=old.pk).update(status="cancelled", cancelled_at=timezone.now())
+    # D2.3b-2: with any Deal, one more query fetches every Deal's expenses (none without a Deal).
+    with CaptureQueriesContext(connection) as one:
+        detail(s, lead)
+    assert len(one.captured_queries) == len(none.captured_queries) + 1
     for _ in range(3):
         d = open_deal(lead, dt.JV)
         Deal.objects.filter(pk=d.pk).update(status="closed", closed_at=timezone.now())
-    open_deal(lead, dt.NOVATION)
-    with django_assert_num_queries(len(none.captured_queries)):
+        Expense.objects.create(deal=d, amount=Decimal("5"))
+    current = open_deal(lead, dt.NOVATION)
+    Expense.objects.create(deal=current, amount=Decimal("7"))
+    with django_assert_num_queries(len(one.captured_queries)):
         assert detail(s, lead)["current_deal"]["deal_type"]["key"] == "novation"
     deal_queries = [q["sql"] for q in none.captured_queries if '"deals_deal"' in q["sql"]]
     assert len(deal_queries) == 1, deal_queries
+    expense_queries = [q["sql"] for q in one.captured_queries if '"deals_expense"' in q["sql"]]
+    assert len(expense_queries) == 1, expense_queries
 
 
 def test_the_schema_documents_current_deal_and_the_option_position():

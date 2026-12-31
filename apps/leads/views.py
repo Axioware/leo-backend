@@ -27,6 +27,12 @@ Stages L1a, L1b-1, L1b-2 and L1b-3: lead endpoints, under /api/v1/companies/{com
   PATCH leads/{lead_id}/contacts/{link_id}/         leads.edit   role, side, label, make primary
   DELETE leads/{lead_id}/contacts/{link_id}/?expected_version=N   leads.edit   take off (not the primary)
   PATCH leads/{lead_id}/contacts/{link_id}/person/  leads.edit   edit the shared person (expected_contact_version)
+  PATCH leads/{lead_id}/acquisitions/               leads.edit   the Acquisitions Save (D2.3b-1)
+  PATCH leads/{lead_id}/deals/{deal_id}/            leads.edit   edit the current Deal (D2.3b-1)
+  GET  leads/{lead_id}/deals/{deal_id}/expenses/    leads.view   a Deal's expenses, total and Profit (D2.3b-2)
+  POST leads/{lead_id}/deals/{deal_id}/expenses/    leads.edit   add an expense to the current Deal; 201 lead detail
+  PATCH leads/{lead_id}/deals/{deal_id}/expenses/{expense_id}/   leads.edit   edit (expected_version)
+  DELETE leads/{lead_id}/deals/{deal_id}/expenses/{expense_id}/?expected_version=N   leads.edit   delete
 
 Visibility comes from ``scope`` only: an out-of-scope, deleted or other company's lead is 404
 ``lead_not_found``, and list filters and search run inside the visible set, so they cannot reveal
@@ -47,14 +53,16 @@ JSON bodies only. Errors are ``{"detail", "code"}`` (validation errors add ``fie
       lead_would_be_inaccessible (the creator could not see the new lead; nothing was created),
       source_inactive, source_vendor_mismatch, stage_not_on_board, stage_inactive (L1b-1),
       invalid_role, invalid_side, side_not_allowed, invalid_label, invalid_kind, name_required,
-      cannot_unset_primary (L1b-4a.1)
+      cannot_unset_primary (L1b-4a.1), expense_invalid (D2.3b-2)
   403 not_authorized, not_note_author (and the standard permission failure)
   404 lead_not_found, board_not_found, stage_not_found, note_not_found, tag_not_found,
-      contact_link_not_found, contact_not_found (L1b-4a.1)
+      contact_link_not_found, contact_not_found (L1b-4a.1), deal_not_found (D2.3b-1), expense_not_found (D2.3b-2)
   409 tag_name_taken, contact_already_on_lead, primary_contact_locked (L1b-4a.1)
   409 contact_version_conflict, with ``current_version`` (the person's)
   409 duplicate_phone, with ``duplicates``: the matching leads the member may see (possibly none)
   409 version_conflict, with ``current_version``
+  409 deal_version_conflict / expense_version_conflict, with ``current_version`` (the Deal's / the expense's);
+      no_deal, deal_not_current (D2.3b-1, D2.3b-2)
   409 pre_operation_hold_off, move_form_unavailable, with ``gate`` {key, requires} (``gates``)
 
 Gated move submissions (D2.2c-2 Phase 2; ``editing.move_lead``, ``move_gates``): the move body may
@@ -88,7 +96,7 @@ from apps.contacts.models import ContactPoint
 from apps.contacts.phones import normalize_phone
 from apps.deals.models import Deal
 
-from . import contacts, deal_editing, editing, notes, scope, tags, timeline
+from . import contacts, deal_editing, deal_expenses, editing, notes, scope, tags, timeline
 from .gates import MoveBlocked
 from .move_gates import MoveFormInvalid
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadTag
@@ -102,6 +110,9 @@ from .serializers import (
     DealEditInvalidSerializer,
     DealUpdateSerializer,
     DealVersionConflictSerializer,
+    ExpenseCreateSerializer,
+    ExpenseListSerializer,
+    ExpenseUpdateSerializer,
     DuplicatePhoneSerializer,
     ExpectedVersionSerializer,
     LeadCardSerializer,
@@ -126,6 +137,7 @@ NOT_FOUND_CODES = {
     "lead_not_found", "board_not_found", "stage_not_found", "note_not_found", "tag_not_found",
     "contact_link_not_found", "contact_not_found",
     "deal_not_found",  # D2.3b-1
+    "expense_not_found",  # D2.3b-2
 }
 CONFLICT_CODES = {
     "tag_name_taken", "contact_already_on_lead", "primary_contact_locked", "request_id_conflict",
@@ -141,6 +153,8 @@ UPDATE_FIELDS = set(LeadUpdateSerializer().fields)
 MOVE_FIELDS = set(LeadMoveSerializer().fields)
 DEAL_UPDATE_FIELDS = set(DealUpdateSerializer().fields)  # D2.3b-1
 ACQUISITIONS_FIELDS = set(AcquisitionsUpdateSerializer().fields)
+EXPENSE_CREATE_FIELDS = set(ExpenseCreateSerializer().fields)  # D2.3b-2
+EXPENSE_UPDATE_FIELDS = set(ExpenseUpdateSerializer().fields)
 
 
 def _error(detail, code, http, **extra):
@@ -152,7 +166,8 @@ class _LeadErrorsMixin:
         if isinstance(exc, DuplicatePhone):
             cards = LeadCardSerializer(_cards(Lead.objects.filter(pk__in=exc.duplicates)).order_by("number"), many=True).data
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, duplicates=cards)
-        if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict, deal_editing.DealVersionConflict)):
+        if isinstance(exc, (editing.VersionConflict, contacts.ContactVersionConflict, deal_editing.DealVersionConflict,
+                            deal_expenses.ExpenseVersionConflict)):
             return _error(exc.messages[0], exc.code, status.HTTP_409_CONFLICT, current_version=exc.current)
         if isinstance(exc, MoveBlocked):
             gate = None
@@ -208,7 +223,9 @@ def _detail(leads):
         Prefetch("tag_links", queryset=LeadTag.objects.select_related("tag").order_by("tag__name")),
         # current_deal (D2.2c-3 H1; D2.3b-1: the latest Deal whatever its status): one query for the
         # lead's Deals with their types (no N+1); the serializer picks the current one.
-        Prefetch("deals", queryset=Deal.objects.select_related("deal_type"), to_attr="deal_list"),
+        # D2.3b-2: and one query for their expenses (the Deal's expenses, total and Profit).
+        Prefetch("deals", queryset=Deal.objects.select_related("deal_type").prefetch_related("expenses"),
+                 to_attr="deal_list"),
     )
 
 
@@ -453,6 +470,99 @@ class LeadDealView(_LeadView):
         version = changes.pop("expected_version")
         deal_editing.update_deal(Actor.api(request.membership), request.company.pk,
                                  effective_permissions(request, request.tenant), lead_id, deal_id, version, changes)
+        return _detail_response(lead_id)
+
+
+# --- D2.3b-2: deal expenses -----------------------------------------------------------------
+
+EXPENSE_ERRORS = {
+    400: ERROR, 403: ERROR, 404: ERROR,
+    409: OpenApiResponse(DealVersionConflictSerializer, description=(
+        "expense_version_conflict with current_version (the expense's); deal_not_current without it."
+    )),
+}
+
+
+class LeadDealExpensesView(_LeadView):
+    """D2.3b-2: a Deal's expenses (``deal_expenses``)."""
+
+    permission_required = {"get": "leads.view", "post": "leads.edit"}
+
+    @extend_schema(responses={200: ExpenseListSerializer, 403: ERROR, 404: ERROR})
+    def get(self, request, company_id, lead_id, deal_id):
+        """
+        Any of the lead's Deals (open, cancelled or closed): its expenses in the order added, their total and
+        the calculated Profit (revenue minus the total; null without a revenue). 404 lead_not_found,
+        deal_not_found.
+        """
+        lead = scope.get_visible_lead(request.company.pk, request.membership.pk, self.lead_scope(request), lead_id)
+        deal = Deal.objects.filter(company_id=request.company.pk, lead_id=lead.pk, pk=deal_id).first()
+        if deal is None:
+            return _error("No such deal on this lead.", "deal_not_found", status.HTTP_404_NOT_FOUND)
+        return Response(ExpenseListSerializer(deal).data)
+
+    @extend_schema(request=ExpenseCreateSerializer, responses={201: LeadDetailSerializer, **EXPENSE_ERRORS})
+    def post(self, request, company_id, lead_id, deal_id):
+        """
+        Add an expense to the lead's current Deal (open, cancelled or closed). category defaults to rehab; amount
+        is required (0 or more); note is optional. Returns the lead detail (the Deal's expenses, total and
+        Profit). Errors: 400 invalid_request, unknown_field; 403 not_authorized, company_suspended;
+        404 lead_not_found, deal_not_found; 409 deal_not_current.
+        """
+        body, error = _body(request, EXPENSE_CREATE_FIELDS)
+        if error:
+            return error
+        serializer = ExpenseCreateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        deal_expenses.add_expense(Actor.api(request.membership), request.company.pk,
+                                  effective_permissions(request, request.tenant), lead_id, deal_id,
+                                  dict(serializer.validated_data))
+        response = _detail_response(lead_id)
+        response.status_code = status.HTTP_201_CREATED
+        return response
+
+
+class LeadDealExpenseView(_LeadView):
+    """D2.3b-2: edit or delete one expense of the lead's current Deal."""
+
+    permission_required = {"patch": "leads.edit", "delete": "leads.edit"}
+
+    @extend_schema(request=ExpenseUpdateSerializer, responses={200: LeadDetailSerializer, **EXPENSE_ERRORS})
+    def patch(self, request, company_id, lead_id, deal_id, expense_id):
+        """
+        Change the category, amount and / or note. expected_version is the expense's. Returns the lead detail.
+        Errors: 400 invalid_request, unknown_field; 403 not_authorized, company_suspended; 404 lead_not_found,
+        deal_not_found, expense_not_found; 409 expense_version_conflict, deal_not_current.
+        """
+        body, error = _body(request, EXPENSE_UPDATE_FIELDS)
+        if error:
+            return error
+        serializer = ExpenseUpdateSerializer(data=body)
+        if error := _valid(serializer):
+            return error
+        changes = dict(serializer.validated_data)
+        version = changes.pop("expected_version")
+        deal_expenses.update_expense(Actor.api(request.membership), request.company.pk,
+                                     effective_permissions(request, request.tenant), lead_id, deal_id, expense_id,
+                                     version, changes)
+        return _detail_response(lead_id)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("expected_version", OpenApiTypes.INT, required=True)],
+        responses={200: LeadDetailSerializer, **EXPENSE_ERRORS},
+    )
+    def delete(self, request, company_id, lead_id, deal_id, expense_id):
+        """
+        Delete an expense (?expected_version=N, the expense's). Returns the lead detail, so the total and Profit
+        are current. Errors as for PATCH.
+        """
+        serializer = ExpectedVersionSerializer(data=request.query_params)
+        if error := _valid(serializer):
+            return error
+        deal_expenses.delete_expense(Actor.api(request.membership), request.company.pk,
+                                     effective_permissions(request, request.tenant), lead_id, deal_id, expense_id,
+                                     serializer.validated_data["expected_version"])
         return _detail_response(lead_id)
 
 

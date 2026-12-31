@@ -48,6 +48,7 @@ RAW_FOREIGN_KEYS = {
     "deal_settings_creason_company_category_fk",
     # D2.2c-2 Phase 1: a deal's lead, type (with its key) and opener are in the deal's company
     "deals_deal_company_lead_fk", "deals_deal_company_type_key_fk", "deals_deal_company_opened_by_fk",
+    "deals_expense_company_deal_fk",  # D2.3b-2: an expense's deal is in its company
     # D2.2c-2 Phase 2: a gate record's lead, history and note (with their lead), option (with its kind or
     # category), deal and actor are in the record's company
     "leads_gaterecord_company_lead_fk", "leads_gaterecord_company_history_fk", "leads_gaterecord_company_note_fk",
@@ -74,6 +75,7 @@ EXPECTED_CHECKS = {
     "deal_settings_dealtype_builtin_not_removed", "deals_deal_status_timestamps",
     "deals_deal_cancelled_after_opened", "deals_deal_closed_after_opened", "deals_deal_fields_by_type",
     "deals_deal_buyer_price_non_negative", "deals_deal_revenue_non_negative",  # D2.3b-1
+    "deals_expense_category_valid", "deals_expense_amount_non_negative", "deals_expense_version_positive",  # D2.3b-2
     # D2.2c-2 Phase 2: gate records
     "leads_gaterecord_gate_valid", "leads_gaterecord_fields_by_gate", "leads_gaterecord_option_snapshot",
     "leads_gaterecord_category_snapshot", "leads_gaterecord_fingerprint_length",
@@ -93,6 +95,7 @@ EXPECTED_INDEXES = {
     "avail_to_member_start_idx", "avail_to_active_idx", "avail_log_company_idx", "avail_log_target_idx",
     # D2.2c-2 Phase 2: gate records (the request key is a partial unique index)
     "leads_gaterecord_lead_idx", "leads_gaterecord_company_request_unique",
+    "deals_expense_deal_idx",  # D2.3b-2
 }
 
 
@@ -266,6 +269,7 @@ def test_only_the_expected_trigger_and_function_exist():
         ("availability_availabilitychangelog", "availability_availabilitychangelog_append_only_trg"),
         ("deal_settings_dealtype", "deal_settings_dealtype_guard_trg"),  # D2.2c-2 Phase 1
         ("deals_deal", "deals_deal_guard_trg"),  # D2.2c-2 Phase 1
+        ("deals_expense", "deals_expense_guard_trg"),  # D2.3b-2
         ("leads_leadevent", "leads_leadevent_append_only_trg"),  # Stage L1a
         ("leads_leadgaterecord", "leads_leadgaterecord_append_only_trg"),  # D2.2c-2 Phase 2
         ("leads_leadstagehistory", "leads_leadstagehistory_append_only_trg"),  # Stage L1a
@@ -275,6 +279,7 @@ def test_only_the_expected_trigger_and_function_exist():
         ("access_accesschangelog_append_only",), ("accounts_membershipjobrolechangelog_append_only",),
         ("availability_availabilitychangelog_append_only",),
         ("deal_settings_dealtype_guard",), ("deals_deal_guard",),  # D2.2c-2 Phase 1
+        ("deals_expense_guard",),  # D2.3b-2
         ("leads_append_only",),  # Stage L1a: one for both tables (+ gate records, D2.2c-2 Phase 2)
         ("teams_teamchangelog_append_only",),
     ]

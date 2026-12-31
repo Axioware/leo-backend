@@ -28,7 +28,8 @@ LEADS_TABLES = {
     "leads_leadseat", "leads_leadstagehistory", "leads_leadevent", "leads_leadnote", "leads_tag",
     "leads_leadtag", "leads_leadattribution", "leads_leadcounter", "leads_leadgaterecord",
 }
-DEALS_TABLES = {"deals_deal"}  # D2.2c-2 Phase 1: deals.0001 depends on leads.0001
+DEALS_TABLES = {"deals_deal", "deals_expense"}  # D2.2c-2 Phase 1: deals.0001 depends on leads.0001; + D2.3b-2
+EXPENSE_TABLES = {"deals_expense"}  # D2.3b-2: deals.0003, reversed before deals.0002
 GATE_TABLES = {"leads_leadgaterecord"}  # D2.2c-2 Phase 2: leads.0005, the first to reverse
 
 
@@ -67,19 +68,21 @@ def test_reverse_and_reapply_while_empty(crm):
         ("leads.0006_lead_offer_pct", True),  # D2.3b-1
         ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
         ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("deals.0002_deal_editing", True),  # D2.3b-1
+        ("leads.0002_lead_created_by", True), ("deals.0003_expense", True),  # D2.3b-2
+        ("deals.0002_deal_editing", True),  # D2.3b-1
         ("deals.0001_initial", True), ("leads.0001_initial", True),
     ]
     try:
         output = guarded_migrate("leads", "zero")
         assert "Unapplying leads.0006_lead_offer_pct" in output and "Unapplying deals.0002_deal_editing" in output
+        assert "Unapplying deals.0003_expense" in output
         assert "Unapplying leads.0005_leadgaterecord" in output
         assert "Unapplying leads.0004_lead_board_live_idx" in output
         assert "Unapplying leads.0003_leadcontact_roles_side_label" in output
         assert "Unapplying leads.0002_lead_created_by" in output and "Unapplying leads.0001_initial" in output
         assert "Unapplying deals.0001_initial" in output
         assert table_names() == sorted(others)
-        assert rows("SELECT count(*) FROM pg_proc WHERE proname IN ('leads_append_only', 'deals_deal_guard')") == [(0,)]
+        assert rows("SELECT count(*) FROM pg_proc WHERE proname IN ('leads_append_only', 'deals_deal_guard', 'deals_expense_guard')") == [(0,)]
         assert data_snapshot(others, where=where) == records  # boards, vendors, contacts untouched
         assert applied("leads") == [] and applied("deals") == []
     finally:
@@ -89,6 +92,7 @@ def test_reverse_and_reapply_while_empty(crm):
     assert "Applying leads.0004_lead_board_live_idx" in output and "Applying deals.0001_initial" in output
     assert "Applying leads.0005_leadgaterecord" in output
     assert "Applying leads.0006_lead_offer_pct" in output and "Applying deals.0002_deal_editing" in output
+    assert "Applying deals.0003_expense" in output
     assert fingerprint() == baseline and pending_forward() == []
     assert data_snapshot(others, where=where) == records
 
@@ -96,7 +100,7 @@ def test_reverse_and_reapply_while_empty(crm):
 def test_reverse_is_refused_once_activity_exists(crm):
     """
     A system-created lead records no creator and no Offer %, so 0006, 0005 (no gate record), 0004 (index only), 0003
-    and 0002 reverse (Django commits each migration on its own), and so do deals.0002 and deals.0001 (no deal
+    and 0002 reverse (Django commits each migration on its own), and so do deals.0003, deals.0002 and deals.0001 (no deal
     exists); then leads.0001's
     guard refuses, keeping every lead table and row. Reapplying restores the exact schema.
     """
@@ -185,7 +189,8 @@ def test_0002_reverse_is_refused_while_a_creator_is_recorded(crm):
 def test_reverse_stops_at_deals_0001_while_a_deal_exists(crm):
     """
     D2.2c-2 Phase 1: with a deal recorded, leads.0006, 0005, 0004, 0003 and 0002 reverse, and so does
-    deals.0002 (D2.3b-1: the deal holds none of its values and no lead holds an Offer %); then deals.0001's
+    deals.0003 (D2.3b-2: no expense) and deals.0002 (D2.3b-1: the deal holds none of its values and no lead
+    holds an Offer %); then deals.0001's
     guard refuses before dropping anything: the deal, every lead table and leads.0001 stay. Reapplying
     restores the exact schema.
     """
@@ -201,18 +206,18 @@ def test_reverse_stops_at_deals_0001_while_a_deal_exists(crm):
     ensure_default_deal_types(crm["c1"])
     deal = Deal.objects.create(lead=created.lead, deal_type=DealType.objects.get(company=crm["c1"], key="cash"))
     before = fingerprint()
-    keep = {"django_migrations": "NOT ((t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord', '0006_lead_offer_pct')) OR (t.app = 'deals' AND t.name = '0002_deal_editing'))"}
+    keep = {"django_migrations": "NOT ((t.app = 'leads' AND t.name IN ('0002_lead_created_by', '0003_leadcontact_roles_side_label', '0004_lead_board_live_idx', '0005_leadgaterecord', '0006_lead_offer_pct')) OR (t.app = 'deals' AND t.name IN ('0002_deal_editing', '0003_expense')))"}
     dropped = {"leads_lead": ["created_by_id", "offer_pct"], "leads_leadcontact": ["side", "label"],
                "deals_deal": ["buyer_price", "revenue", "under_contract_on"]}  # D2.3b-1
-    kept = [t for t in table_names() if t not in GATE_TABLES]
+    kept = [t for t in table_names() if t not in GATE_TABLES | EXPENSE_TABLES]
     records = data_snapshot(kept, where=keep, without_columns=dropped)
     try:
         with pytest.raises(IrreversibleError) as refusal:
             guarded_migrate("leads", "zero")
         assert "deals.0001" in str(refusal.value) and "1 deal(s) exist" in str(refusal.value)
         assert applied("leads") == ["0001_initial"] and applied("deals") == ["0001_initial"]
-        assert set(table_names()) >= (LEADS_TABLES - GATE_TABLES) | DEALS_TABLES
-        assert not set(table_names()) & GATE_TABLES
+        assert set(table_names()) >= (LEADS_TABLES - GATE_TABLES) | (DEALS_TABLES - EXPENSE_TABLES)
+        assert not set(table_names()) & (GATE_TABLES | EXPENSE_TABLES)
         assert data_snapshot(kept, where=keep, without_columns=dropped) == records
     finally:
         guarded_migrate()

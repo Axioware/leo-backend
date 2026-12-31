@@ -70,14 +70,14 @@ DEAL_SETTINGS_TABLES = {
     "deal_settings_dealtype",
     "deal_settings_handoffdefaults",  # D2.2c-3 H5 (deal_settings.0004: depends on accounts.0003)
 }
-DEALS_TABLES = {"deals_deal"}
+DEALS_TABLES = {"deals_deal", "deals_expense"}  # + D2.3b-2 expenses (deals.0003; none here)
 LEADS_FUNCTION = "leads_append_only"
 LEADS_TRIGGERS = ["leads_leadevent", "leads_leadgaterecord", "leads_leadstagehistory"]  # + D2.2c-2 Phase 2
 AVAILABILITY_LOG = "availability_availabilitychangelog"
 AVAILABILITY_FUNCTION = "availability_availabilitychangelog_append_only"
 # D2.2c-2 Phase 1: the deal-type and deal guards (refuse deletes; preserve deal history)
-DEAL_FUNCTIONS = ["deal_settings_dealtype_guard", "deals_deal_guard"]
-DEAL_TRIGGER_TABLES = ["deal_settings_dealtype", "deals_deal"]
+DEAL_FUNCTIONS = ["deal_settings_dealtype_guard", "deals_deal_guard", "deals_expense_guard"]  # + D2.3b-2
+DEAL_TRIGGER_TABLES = ["deal_settings_dealtype", "deals_deal", "deals_expense"]
 MEMBERSHIP = "accounts_companymembership"
 USER = "accounts_user"
 NO_VERIFIED = {USER: ["email_verified_at", "credentials_version"]}  # accounts.0004/0005 add them; reversing drops them
@@ -170,7 +170,8 @@ def test_rollback_and_reapply_accounts_0003_with_access_0001(seeded):
         ("teams.0001_initial", True), ("leads.0006_lead_offer_pct", True),  # D2.3b-1
         ("leads.0005_leadgaterecord", True), ("leads.0004_lead_board_live_idx", True),
         ("leads.0003_leadcontact_roles_side_label", True),
-        ("leads.0002_lead_created_by", True), ("deals.0002_deal_editing", True),  # D2.3b-1
+        ("leads.0002_lead_created_by", True), ("deals.0003_expense", True),  # D2.3b-2
+        ("deals.0002_deal_editing", True),  # D2.3b-1
         ("deals.0001_initial", True), ("leads.0001_initial", True),
         ("sources.0001_initial", True),
         ("pipelines.0001_initial", True), (f"invitations.{INVITATIONS_2}", True), ("invitations.0001_initial", True),

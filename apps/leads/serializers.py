@@ -5,13 +5,14 @@ from rest_framework import serializers
 
 from apps.common.drf import CompanyScopedRelatedField, CompanyScopedSerializerMixin
 from apps.contacts.models import Contact, ContactPoint
-from apps.deals.models import Deal
+from apps.deals.models import DEFAULT_EXPENSE_CATEGORY, EXPENSE_CATEGORIES, EXPENSE_NOTE_MAX, Deal
 from apps.sources.models import Source, Vendor
 
 from apps.deal_settings import deal_types as dt
 
 from . import constants as c
 from .deal_editing import pick_current
+from .deal_expenses import expenses_total, profit
 from .models import Lead, LeadContact, LeadNote, LeadProperty, LeadSeat, LeadTag, Property, Tag
 from .services import ADD_PROPERTY
 
@@ -174,12 +175,66 @@ def under_mao(deal, lead):
     return None if mao is None else mao - deal.contract_price
 
 
-class CurrentDealSerializer(serializers.Serializer):
+class ExpenseSerializer(serializers.Serializer):
+    """D2.3b-2: one expense of a Deal (Category, Amount, optional Note) [LEO]."""
+
+    id = serializers.UUIDField()
+    category = serializers.ChoiceField(choices=EXPENSE_CATEGORIES)
+    category_label = serializers.CharField(source="get_category_display")
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2)
+    note = serializers.CharField(allow_blank=True)
+    version = serializers.IntegerField(help_text="Send as expected_version to edit or delete this expense.")
+    created_at = serializers.DateTimeField()
+    updated_at = serializers.DateTimeField()
+
+
+def expenses_of(deal):
+    """The Deal's expenses in list order (uses the lead detail prefetch when present)."""
+    return list(deal.expenses.all())
+
+
+_TOTAL_FIELD = serializers.DecimalField(max_digits=16, decimal_places=2, help_text="The sum of the expense amounts.")
+_PROFIT_FIELD = serializers.DecimalField(
+    max_digits=16, decimal_places=2, allow_null=True,
+    help_text="Calculated, never stored: revenue minus the total expenses; null when revenue is empty. May be "
+    "negative when the expenses exceed the revenue.",
+)
+
+
+class _ExpenseFiguresMixin(serializers.Serializer):
+    """``expenses``, ``expenses_total`` and ``profit`` of a Deal (D2.3b-2)."""
+
+    expenses = serializers.SerializerMethodField()
+    expenses_total = serializers.SerializerMethodField()
+    profit = serializers.SerializerMethodField()
+
+    def _rows(self, deal):
+        cache = self.context.setdefault("_expense_rows", {})
+        if deal.pk not in cache:
+            cache[deal.pk] = expenses_of(deal)
+        return cache[deal.pk]
+
+    @extend_schema_field(ExpenseSerializer(many=True))
+    def get_expenses(self, deal):
+        return ExpenseSerializer(self._rows(deal), many=True).data
+
+    @extend_schema_field(_TOTAL_FIELD)
+    def get_expenses_total(self, deal):
+        return f"{expenses_total(self._rows(deal)):.2f}"
+
+    @extend_schema_field(_PROFIT_FIELD)
+    def get_profit(self, deal):
+        value = profit(deal.revenue, self._rows(deal))
+        return None if value is None else f"{value:.2f}"
+
+
+class CurrentDealSerializer(_ExpenseFiguresMixin, serializers.Serializer):
     """
     The lead's current Deal (design §4, §6.2): D2.2c-3 H1, and from D2.3b-1 the latest one whatever
     its status (``deal_editing.pick_current``), with its version (for editing), the Dispositions
     figures, the editable Under contract date and the calculated Under MAO. Read only. Pass the
-    lead as ``context["lead"]`` for Under MAO (null without it).
+    lead as ``context["lead"]`` for Under MAO (null without it). D2.3b-2: its expenses, their total
+    and the calculated Profit.
     """
 
     id = serializers.UUIDField()
@@ -328,6 +383,35 @@ class AcquisitionsUpdateSerializer(serializers.Serializer):
     projected_fee = _amount()
     deal_type = serializers.UUIDField(required=False)
     under_contract_on = serializers.DateField(required=False, allow_null=True)
+
+
+class ExpenseCreateSerializer(serializers.Serializer):
+    """D2.3b-2 POST of an expense. The category defaults to Rehab, like LEO's Add form."""
+
+    category = serializers.ChoiceField(choices=EXPENSE_CATEGORIES, default=DEFAULT_EXPENSE_CATEGORY)
+    amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=0,
+        help_text="Stored as sent. Closing costs / Commission percentages are calculated by the client "
+        "(percentage x buyer price); no percentage is stored.",
+    )
+    note = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=EXPENSE_NOTE_MAX,
+                                 trim_whitespace=False)
+
+
+class ExpenseUpdateSerializer(serializers.Serializer):
+    """D2.3b-2 PATCH of an expense: expected_version (the expense's) plus any of these (sent = set)."""
+
+    expected_version = serializers.IntegerField(min_value=1, help_text="The expense's version.")
+    category = serializers.ChoiceField(choices=EXPENSE_CATEGORIES, required=False)
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False)
+    note = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=EXPENSE_NOTE_MAX,
+                                 trim_whitespace=False)
+
+
+class ExpenseListSerializer(_ExpenseFiguresMixin, serializers.Serializer):
+    """D2.3b-2: a Deal's expenses with their total and the calculated Profit."""
+
+    deal = serializers.UUIDField(source="pk")
 
 
 class DealVersionConflictSerializer(serializers.Serializer):

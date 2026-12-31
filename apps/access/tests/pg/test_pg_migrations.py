@@ -40,7 +40,8 @@ def test_every_migration_on_disk_is_applied_and_nothing_else():
     # + deal_settings.0003 and leads.0005 (D2.2c-2 Phase 2 option identity keys and gate records)
     # + deal_settings.0004 (D2.2c-3 H5 hand-off defaults)
     # + deals.0002 and leads.0006 (D2.3b-1 deal editing and Offer %)
-    assert len(on_disk) == 63
+    # + deals.0003 (D2.3b-2 expenses)
+    assert len(on_disk) == 64
     assert pending_forward() == []
 
 
@@ -73,6 +74,8 @@ def test_application_order_respects_the_dependencies():
     for dependency in ("deals.0001_initial", f"accounts.{ACCOUNTS_3}"):  # D2.3b-1
         assert at(dependency) < at("deals.0002_deal_editing")
     assert at("leads.0005_leadgaterecord") < at("leads.0006_lead_offer_pct")  # D2.3b-1
+    for dependency in ("deals.0002_deal_editing", f"accounts.{ACCOUNTS_3}"):  # D2.3b-2
+        assert at(dependency) < at("deals.0003_expense")
 
 
 def test_access_0001_declares_exactly_its_two_dependencies():
@@ -91,7 +94,8 @@ def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations
     # + D2.2c-2 Phase 1: deal_settings_dealtype and deals_deal
     # + D2.2c-2 Phase 2: leads_leadgaterecord
     # + D2.2c-3 H5: deal_settings_handoffdefaults
-    assert len(names) == 58
+    # + D2.3b-2: deals_expense (deals.0003)
+    assert len(names) == 59
     assert [t for t in names if t.startswith("access_")] == ACCESS_TABLES
     assert [t for t in names if t.startswith("availability_")] == [
         "availability_availabilitychangelog", "availability_memberavailability",
@@ -106,7 +110,7 @@ def test_the_tables_are_the_14_of_the_base_project_plus_access_teams_invitations
         "deal_settings_cancellationcategory", "deal_settings_cancellationreason", "deal_settings_dealtype",
         "deal_settings_handoffdefaults", "deal_settings_movereason",
     ]
-    assert [t for t in names if t.startswith("deals_")] == ["deals_deal"]
+    assert [t for t in names if t.startswith("deals_")] == ["deals_deal", "deals_expense"]  # + D2.3b-2
 
 
 def test_no_application_data_was_created_by_migrating():
